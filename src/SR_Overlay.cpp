@@ -70,13 +70,13 @@ bool g_waitKeyRelease;           // after closing: the keyboard stays blocked un
 
 Conditions M;   // the menu's working copy
 int g_row;      // index into the visible rows of the current tab (VisibleRows); 0 = the tab bar
-// Two tabs: Race setup (mode, time of day, weather, difficulty, AI count) and Weapons (weapons mode, then the Custom
+// Two tabs: Race setup (mode, time of day, weather, traffic, difficulty, AI count) and Weapons (weapons mode, then the Custom
 // charges). Row ids; the charge rows (enum Weapon + kRowFirstCharge) can be selected only for Custom; with Classic
 // they are shown greyed out with the Classic Hot Pursuit preset (v27) and the cursor skips them.
 enum Tab { kTabSetup, kTabWeapons, kTabCount };
 const char* const kTabNames[kTabCount] = {"Race setup", "Weapons"};
 int g_tab;
-enum { kRowTabs, kRowMode, kRowTime, kRowTimeProgression, kRowWeather, kRowDifficulty, kRowRacers, kRowCops, kRowWeaponLevel, kRowWeapons, kRowFirstCharge };
+enum { kRowTabs, kRowMode, kRowTime, kRowTimeProgression, kRowWeather, kRowTraffic, kRowDifficulty, kRowRacers, kRowCops, kRowWeaponLevel, kRowWeapons, kRowFirstCharge };
 int VisibleRows(int* ids) {
     int n = 0;
     ids[n++] = kRowTabs;
@@ -85,6 +85,7 @@ int VisibleRows(int* ids) {
         ids[n++] = kRowTime;
         ids[n++] = kRowTimeProgression;
         ids[n++] = kRowWeather;
+        ids[n++] = kRowTraffic;
         ids[n++] = kRowDifficulty;
         ids[n++] = kRowRacers;
         if (M.eventMode == kModeHotPursuit) ids[n++] = kRowCops;  // Race and Cop Hot Pursuit: racers only
@@ -251,6 +252,8 @@ void CloseMenu(bool save) {
     g_waitPadRelease = true;
     g_waitKeyRelease = true;
     Conditions c = SR_GetConditions();
+    if (c.traffic == kTrafficEventDefault) SR_Log("conditions menu %s: traffic event default", save ? "saved" : "cancelled");
+    else SR_Log("conditions menu %s: traffic level %d (%d %%)", save ? "saved" : "cancelled", c.traffic, TrafficLevelPercent(c.traffic));
     SR_Log("conditions menu %s: %s, %s, %s (time progression %s), %s, weapons %s level %d (racers %d %d %d %d, cops %d %d %d %d), AI: race %d racers, "
            "hot pursuit %d racers + %d cops, cop hot pursuit %d racers", save ? "saved" : "cancelled",
            kEventModeNames[c.eventMode], kDifficultyNames[c.difficulty], kTimeNames[c.time], c.timeProgression ? "on" : "off", kWeatherNames[c.weather], kWeaponsModeNames[c.weaponsMode], c.weaponLevel, c.charges[0], c.charges[1],
@@ -293,6 +296,10 @@ void Step(int dir) {
     else if (id == kRowTime) M.time = (M.time + dir + kTimeCount) % kTimeCount;
     else if (id == kRowTimeProgression) M.timeProgression = !M.timeProgression;
     else if (id == kRowWeather) M.weather = (M.weather + dir + kWeatherCount) % kWeatherCount;
+    else if (id == kRowTraffic) {  // v46: Event default, 0, 1 ... 5 (v47; wraps like the other rows)
+        const int n = kTrafficLevelMax - kTrafficEventDefault + 1;
+        M.traffic = (M.traffic - kTrafficEventDefault + dir + n) % n + kTrafficEventDefault;
+    }
     else if (id == kRowRacers || id == kRowCops) StepCount(id, dir);
     else if (id == kRowWeaponLevel)
         M.weaponLevel = (M.weaponLevel - kWeaponLevelMin + dir + kWeaponLevelMax - kWeaponLevelMin + 1) %
@@ -405,7 +412,7 @@ void PromptBar(const Prompt* ps, int n, ImU32 col) {
 void MeasureLayout() {
     const float em = g_fontPx;
     char up[64], v[64];
-    const char* labels[] = {"Mode", "Time of day", "Time progression", "Weather", "Difficulty", "Racers", "Cops", "Weapon level", "Weapons"};
+    const char* labels[] = {"Mode", "Time of day", "Time progression", "Weather", "Traffic", "Difficulty", "Racers", "Cops", "Weapon level", "Weapons"};
     float lw = 0, vw = 0;
     for (const char* l : labels) { float t = TextW(g_fontIt, Upper(l, up, 64)); if (t > lw) lw = t; }
     for (int w = 0; w < kWeaponCount; ++w) {
@@ -420,6 +427,7 @@ void MeasureLayout() {
     for (int i = 0; i < kWeatherCount; ++i) value(kWeatherLabels[i]);
     for (int i = 0; i < kDifficultyCount; ++i) value(kDifficultyNames[i]);
     value("Classic Hot Pursuit");
+    value("Event default");
     value("Custom");
     value("10");
     g_valueX = em * 0.6f + lw + em * 1.5f;
@@ -504,6 +512,10 @@ void DrawMenu() {
         Row(kRowTime, "Time of day", kTimeNames[M.time]);
         Row(kRowTimeProgression, "Time progression", M.timeProgression ? "On" : "Off");
         Row(kRowWeather, "Weather", kWeatherLabels[M.weather]);
+        char tr[24];
+        if (M.traffic == kTrafficEventDefault) sprintf(tr, "Event default");
+        else sprintf(tr, "%d", M.traffic);
+        Row(kRowTraffic, "Traffic", tr);
         Row(kRowDifficulty, "Difficulty", kDifficultyNames[M.difficulty]);
         char r[8], c[8];
         if (M.eventMode == kModeHotPursuit) {

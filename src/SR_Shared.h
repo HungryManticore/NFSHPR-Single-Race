@@ -33,7 +33,18 @@ struct Conditions {
     int copRacers;   // Cop Hot Pursuit (v29, ini [CopHotPursuit] Racers): AI racers, kCopRacersMin..kCopRacersMax
     int timeProgression;  // v36, ini [Conditions] TimeProgression=On|Off: 1 = the clock runs as in the event, 0 = it stays at the start time
     int weaponLevel;      // v37, ini [Weapons] Level: kWeaponLevelMin..kWeaponLevelMax, for every weapon of every competitor
+    int traffic;          // v46, ini [Traffic] Density: kTrafficEventDefault (key empty) or a level kTrafficLevelMin..kTrafficLevelMax
 };
+// Traffic density (v46; v47: levels 0-5): level n = n * 100 %. Above 500 % the game drops and re-adds traffic cars
+// in view (seen at 999 %); 1000 % crashed it at launch.
+const int kTrafficEventDefault = -1, kTrafficLevelMin = 0, kTrafficLevelMax = 5, kTrafficPercentMax = 500;
+inline int TrafficLevelPercent(int level) { return (level > kTrafficLevelMax ? kTrafficLevelMax : level) * 100; }
+// the level shown for an ini percentage (a hand-typed value in between goes to the nearest level)
+inline int TrafficPercentLevel(int pct) {
+    if (pct < 0) return kTrafficEventDefault;
+    int n = (pct + 50) / 100;
+    return n > kTrafficLevelMax ? kTrafficLevelMax : n;
+}
 // Weapon level (v37): the game's 3 upgrade levels; written into the Single Race weapon sets as Cop/RacerWeaponLevel.
 const int kWeaponLevelMin = 1, kWeaponLevelMax = 3, kDefaultWeaponLevel = 1;
 // AI count limits: 8 cars in an event (the player + 7). The Hot Pursuit events hold 6 racers and 6 cops.

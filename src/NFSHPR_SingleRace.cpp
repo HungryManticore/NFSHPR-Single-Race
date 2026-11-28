@@ -94,6 +94,14 @@
 //     only once the camera world has streamed too, at most [Loading] IntroStreamWait seconds (default 10, 0 = off)
 //     after the world itself; only for the first wait of each event (StopTraffic until it first reports true).
 //
+// 13. Traffic density (v45; v46: overlay row "Traffic" between Weather and Difficulty, plus "Event default" = the key
+//     empty; v47: levels 0-5 = 0, 100 ... 500 %, shown as the level only. At 999 % traffic cars vanished and popped
+//     up in view; 1000 % crashed the game at launch). Every mode script's "Load" part runs Primitive.SetTrafficDensityOverride, which calls
+//     the native SetTrafficDensity(true, GetChallengeParam("TrafficDensity") / 100); the event record's field
+//     ce4961e7 is a percentage (career events 10-200, most 100). The challenge cleanup calls SetTrafficDensity(false).
+//     For Single Race events (not online) the helper answers GetChallengeParam("TrafficDensity") with
+//     [Traffic] Density (0-500 %); the key empty or missing = the event's own value. No overlay setting yet.
+//
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
 
@@ -1066,6 +1074,9 @@ OpponentSettings S;
 // ini [HotPursuit] CopRespawnTime (v33): seconds for every difficulty, or -1 = the difficulty's own (key empty)
 volatile LONG g_copRespawnOverride = -1;
 const int kCopRespawnMax = 3600;
+// v45: ini [Traffic] Density, percent (100 = normal traffic), or -1 = the event's own value (key empty / missing)
+volatile LONG g_trafficDensity = -1;
+const int kTrafficDensityMax = kTrafficPercentMax;  // v47: 500 (999 made traffic cars vanish and pop up; 1000 crashed)
 int g_introStreamWait = 10;  // v43: [Loading] IntroStreamWait, seconds (0 = off)
 const int kIntroStreamWaitMax = 60;
 
@@ -1107,6 +1118,12 @@ const char kDefaultIni[] =
     "; Seconds until a wrecked cop comes back (0-3600). Empty = the difficulty's own (Easy 60, Medium 60, Hard 90);\r\n"
     "; a number here is used for all three difficulties.\r\n"
     "CopRespawnTime=\r\n"
+    "\r\n"
+    "[Traffic]\r\n"
+    "; Single Race events: traffic density in percent (0 = no traffic, 100 = normal, at most 500). Set in the overlay\r\n"
+    "; (Traffic: levels 0-5 = 0, 100 ... 500).\r\n"
+    "; Empty = the event's own value (the career events use 10-200, most 100).\r\n"
+    "Density=\r\n"
     "\r\n"
     "[CopHotPursuit]\r\n"
     "; Single Race cop-side Hot Pursuits (you are the cop): AI racers 1-7. Set in the overlay.\r\n"
@@ -1160,7 +1177,8 @@ const char kDefaultIni[] =
 
 CRITICAL_SECTION g_condLock;
 Conditions g_cond = {kModeRace, kNoon, kDry, kWeaponsClassic, {2, 2, 1, 1, 2, 2, 2, 1}, VK_F5, 0, kMedium,
-                     kDefaultRaceRacers, kDefaultHpRacers, kDefaultHpCops, kDefaultCopRacers, 1, kDefaultWeaponLevel};
+                     kDefaultRaceRacers, kDefaultHpRacers, kDefaultHpCops, kDefaultCopRacers, 1, kDefaultWeaponLevel,
+                     kTrafficEventDefault};
 const int kDefaultCharges[kWeaponCount] = {2, 2, 1, 1, 2, 2, 2, 1};
 
 int NameIndex(const wchar_t* text, const char* const* names, int count, int def) {
@@ -1172,6 +1190,31 @@ int NameIndex(const wchar_t* text, const char* const* names, int count, int def)
 }
 
 int IniInt(const wchar_t* sec, const wchar_t* key, int def);
+
+// ini [Traffic] Density (v45): percent 0-999, or -1 = the event's own (key empty). An older ini gets the key, empty.
+LONG ReadTrafficDensity(bool log) {
+    wchar_t t[64];
+    if (GetPrivateProfileStringW(L"Traffic", L"Density", L"\x01", t, 64, g_iniPath) == 1 && t[0] == 1) {
+        WritePrivateProfileStringW(L"Traffic", L"Density", L"", g_iniPath);
+        t[0] = 0;
+    }
+    const wchar_t* q = t;
+    while (*q == L' ' || *q == L'\t') ++q;
+    if (!*q) return -1;
+    long n = 0;
+    const wchar_t* d = q;
+    for (; *d >= L'0' && *d <= L'9'; ++d) n = n < 100000 ? n * 10 + (*d - L'0') : n;
+    while (*d == L' ' || *d == L'\t') ++d;
+    if (d == q || *d) {
+        if (log) Log("ini [Traffic] Density=%ls is not a whole number (percent) - the event's own density is used", q);
+        return -1;
+    }
+    if (n > kTrafficDensityMax) {
+        if (log) Log("ini [Traffic] Density=%ld is more than %d - %d is used", n, kTrafficDensityMax, kTrafficDensityMax);
+        n = kTrafficDensityMax;
+    }
+    return n;
+}
 
 void LoadConditions() {
     Conditions c;
@@ -1238,6 +1281,8 @@ void LoadConditions() {
         int n = (int)GetPrivateProfileIntW(L"Weapons", L"Level", kDefaultWeaponLevel, g_iniPath);
         c.weaponLevel = n < kWeaponLevelMin ? kWeaponLevelMin : n > kWeaponLevelMax ? kWeaponLevelMax : n;
     }
+    // traffic density (v46: the overlay's level)
+    c.traffic = TrafficPercentLevel((int)ReadTrafficDensity(false));
     // AI count, one section per mode (an ini from before v24: add them with the defaults)
     if (!GetPrivateProfileStringW(L"Race", L"Racers", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"Race", L"Racers", L"7", g_iniPath);
@@ -1315,6 +1360,8 @@ void LoadSettings() {
         }
         InterlockedExchange(&g_copRespawnOverride, secs);
     }
+    // v45: traffic density
+    InterlockedExchange(&g_trafficDensity, ReadTrafficDensity(true));
     // v43: intro streaming wait (an older ini: add the section with the default)
     if (!GetPrivateProfileStringW(L"Loading", L"IntroStreamWait", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"Loading", L"IntroStreamWait", L"10", g_iniPath);
@@ -1991,6 +2038,19 @@ int Hook_GetChallengeParam(lua_State* L) {
     char key[48] = {};
     if (haveName) memcpy(key, name, len < sizeof(key) - 1 ? len : sizeof(key) - 1);  // the stack is about to change
     int n = g_bindings[kGetChallengeParam].original(L);
+    // v45: traffic density, any Single Race mode (read by Primitive.SetTrafficDensityOverride)
+    if (haveName && n == 1 && !strcmp(key, "TrafficDensity") && E.singleRace && !InOnlineEvent()) {
+        LONG pct = g_trafficDensity;
+        double was = lua_type_(L, -1) == LUA_TNUMBER ? lua_tonumber_(L, -1) : -1.0;
+        if (pct >= 0 && lua_type_(L, -1) == LUA_TNUMBER) {
+            lua_settop_(L, -2);
+            lua_pushnumber_(L, (double)pct);
+            Log("traffic density %d %% (ini [Traffic] Density; event %.0f %%)", (int)pct, was);
+        } else {
+            Log("traffic density: event's own %.0f %%", was);
+        }
+        return n;
+    }
     if (const CopPursuitPreset* q = haveName && n == 1 ? CurrentCopPreset() : nullptr) {
         if (!strcmp(key, "LocalPlayerCopToughnessScale") && lua_type_(L, -1) == LUA_TNUMBER) {
             double was = lua_tonumber_(L, -1);
@@ -3103,7 +3163,14 @@ void SR_SetConditions(const Conditions& c) {
     g_cond.copRacers = c.copRacers;
     g_cond.timeProgression = c.timeProgression;
     g_cond.weaponLevel = c.weaponLevel;
+    g_cond.traffic = c.traffic;
     LeaveCriticalSection(&g_condLock);
+    // traffic (v46): written only when the level changed, so a hand-typed percentage between levels stays
+    if (c.traffic != TrafficPercentLevel((int)ReadTrafficDensity(false))) {
+        wchar_t d[16] = L"";
+        if (c.traffic != kTrafficEventDefault) _snwprintf(d, 16, L"%d", TrafficLevelPercent(c.traffic));
+        WritePrivateProfileStringW(L"Traffic", L"Density", d, g_iniPath);
+    }
     wchar_t w[32];
     MultiByteToWideChar(CP_ACP, 0, kEventModeNames[c.eventMode], -1, w, 32);
     WritePrivateProfileStringW(L"Event", L"Mode", w, g_iniPath);
@@ -3184,7 +3251,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 44 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 47 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
