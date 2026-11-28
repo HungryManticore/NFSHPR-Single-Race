@@ -33,6 +33,11 @@
 //     the game hands out the weapons. The AI set gets all 8 charges; the player set only those of the player's
 //     own side (racer weapons on the racer side, cop weapons in a cop pursuit), as in the career events. With
 //     no charges of its own the player never "has had a weapon", so the HUD hides the weapons panel (v30).
+//     v44: the AI set's cop weapons also get Recharge (+4, float s: a used charge comes back) and UseDelay (+8,
+//     float s: wait before the same weapon can be used again) plus the recharge flag (+0xC) by difficulty
+//     (kCopWeaponTiming). The set is a copy of the online set 744442 (no recharge, 15-30 s delays), so the cops
+//     used everything in the first minute or two; career cops refill (median 20-45 s) and wait 30-60 s.
+//     A cop weapon with 0 charges gets no recharge. Racer weapons and the player set are left as they are.
 //  6. Picker lists (v21). Each online location's event list is a GameDB record in GAMEPLAY.BNDL (schema 321665,
 //     hash 69322e6b, ids 744417-744428: one u32 array of event ids), which the picker reads through
 //     Location.Events / NumEvents. While the Single Race picker is in use, the helper writes the location's
@@ -80,6 +85,15 @@
 //     racers ([CopHotPursuit] Racers). Difficulty presets from career cop events (balancing incl.
 //     HotPursuitCopBalancingData, LocalPlayerCopToughnessScale, racer toughness).
 //
+// 12. Intro streaming (v43). Every mode script's "Load" part runs Primitive.WaitForWorldStreaming, which polls the
+//     native HasFinishedStreamingWorld until it is true (offline there is no timeout: KF_MAX_LOADING_TIMEOUT only
+//     prints). It does not wait for the camera's world (HasFinishedStreamingCameraWorld, which the game itself
+//     checks before showing its post-race sequences). With few cars the load ends before the area the intro
+//     camera shows has streamed in, so the multiplayer Hot Pursuit intro (278552) showed a large patch of ground
+//     with no texture (1 racer + 1 cop, any route). For Single Race events HasFinishedStreamingWorld reports true
+//     only once the camera world has streamed too, at most [Loading] IntroStreamWait seconds (default 10, 0 = off)
+//     after the world itself; only for the first wait of each event (StopTraffic until it first reports true).
+//
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
 
@@ -124,6 +138,7 @@ int Hook_GetChallengeParam(lua_State* L);
 int Hook_GetOpponentToughness(lua_State* L);
 int Hook_ResolveStringBinding(lua_State* L);
 int Hook_GetOpponentColourId(lua_State* L);
+int Hook_StreamWorld(lua_State* L);
 
 Binding g_bindings[] = {
     {"SendCommandLink", 0x130170, 0x12D56E, Hook_SendCommandLink, nullptr},
@@ -147,6 +162,18 @@ const int kResolveStringSlot = 36;
 // AI racer paint colours: GetOpponentColourId, trampoline slot 37.
 Binding g_opponentColour = {"GetOpponentColourId", 0x28E750, 0x28DA18, Hook_GetOpponentColourId, nullptr};
 const int kOpponentColourSlot = 37;
+// Intro streaming (v43): HasFinishedStreamingWorld hooked; HasFinishedStreamingCameraWorld only called. Their
+// registration sites are found at start-up (FindRegistration). v43b: unlike the other natives these two are plain
+// functions, not jmp thunks into the protector's pool (natives.txt: no pool index), so the hook is an inline hook
+// (trampoline slots 56-57, stub 58) when the function doesn't start with a jmp.
+// v43c: 43b used slots 50-52, which are part of the location getter's stub (slots 48-51): the picker crashed.
+// Trampoline slot map (16 bytes each, page of 256): 0-10 Lua bindings, 11 balancing setup, 12-15 intro setup,
+// 16-19 weapon set loader, 20-23 competitor info update, 24-35 loading screen (3 inline hooks), 36 ResolveStringBinding,
+// 37 GetOpponentColourId, 40-43 language load, 44-47 location getter (trampoline + jmp), 48-51 location getter stub,
+// 56-58 intro streaming. Free: 38-39, 52-55, 59+.
+Binding g_streamWorld = {"HasFinishedStreamingWorld", 0x296630, 0, Hook_StreamWorld, nullptr};
+Binding g_streamCameraWorld = {"HasFinishedStreamingCameraWorld", 0x296740, 0, nullptr, nullptr};
+const int kStreamWorldSlot = 56;
 
 // ---- weapons
 // SetupChallengeWeaponAvailability (Lua) reads the event's weapon sets - field d0ed6077 for the player,
@@ -158,7 +185,7 @@ const int kOpponentColourSlot = 37;
 // Count u32, two floats, a flag byte) plus the cop / racer weapon levels; field names hash with the game's
 // CRC (CopEMP 284a9e67, CopSpikeStrip 6acaa851, Helicopter ab40bdd5, Jammer 51bd94c1, Overdrive 5f24c217,
 // RacerEMP 342b4f19, RacerSpikeStrip 51986529, RoadBlock 483378f8, CopWeaponLevel ea93e8f7,
-// RacerWeaponLevel 47273606, Count e7477891).
+// RacerWeaponLevel 47273606, Count e7477891, Recharge 11b351e3, UseDelay 588f18d4; flag 820d4639 unnamed).
 const uintptr_t kRvaWeaponSetLoader = 0x380330, kRvaWeaponSetLoaderCaller = 0x2BB5E1F;
 const uint8_t kWeaponSetLoaderPrologue[18] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24,
                                               0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x41, 0x54};
@@ -1039,6 +1066,8 @@ OpponentSettings S;
 // ini [HotPursuit] CopRespawnTime (v33): seconds for every difficulty, or -1 = the difficulty's own (key empty)
 volatile LONG g_copRespawnOverride = -1;
 const int kCopRespawnMax = 3600;
+int g_introStreamWait = 10;  // v43: [Loading] IntroStreamWait, seconds (0 = off)
+const int kIntroStreamWaitMax = 60;
 
 const char kDefaultIni[] =
     "; NFSHPR Single Race - re-read at the start of every event.\r\n"
@@ -1119,6 +1148,11 @@ const char kDefaultIni[] =
     "; Text of the main menu item that opens Single Race (the game's \"WALL\"). Read at game start.\r\n"
     "; \\n = line break (e.g. SINGLE\\nRACE). Empty = keep WALL.\r\n"
     "Text=SINGLE RACE\r\n"
+    "\r\n"
+    "[Loading]\r\n"
+    "; Single Race events: once the world has loaded, wait up to this many seconds (0-60) for the area the intro\r\n"
+    "; camera shows, so the intro has no missing ground. 0 = don't wait.\r\n"
+    "IntroStreamWait=10\r\n"
     "\r\n"
     "[Log]\r\n"
     "; 1 = write NFSHPR_SingleRace.log next to the asi, 0 = no log. Read at game start.\r\n"
@@ -1280,6 +1314,13 @@ void LoadSettings() {
             else secs = n > kCopRespawnMax ? kCopRespawnMax : n;
         }
         InterlockedExchange(&g_copRespawnOverride, secs);
+    }
+    // v43: intro streaming wait (an older ini: add the section with the default)
+    if (!GetPrivateProfileStringW(L"Loading", L"IntroStreamWait", L"", t, 64, g_iniPath))
+        WritePrivateProfileStringW(L"Loading", L"IntroStreamWait", L"10", g_iniPath);
+    {
+        int w = IniInt(L"Loading", L"IntroStreamWait", 10);
+        g_introStreamWait = w < 0 ? 0 : (w > kIntroStreamWaitMax ? kIntroStreamWaitMax : w);
     }
     LoadConditions();
 }
@@ -1455,6 +1496,175 @@ void PickOpponentsAtStart(lua_State* L) {
     E.prePicked = true;
 }
 
+// ---- intro streaming (v43, see 12. in the header)
+bool Install(Binding& b, int slot);
+bool InstallInline(const char* what, uintptr_t rva, const uint8_t* prologue, size_t checkLen, size_t stolen, int tslot,
+                   int sslot, void* hook, void** original);
+struct StreamWait {
+    bool armed;          // from StopTraffic of a Single Race event until the wait first reports true
+    DWORD start;         // StopTraffic
+    DWORD worldAt;       // the world itself reported streamed (0 = not yet)
+    bool cameraLogged;   // "camera world not streamed yet" logged
+};
+StreamWait g_stream;
+bool g_streamHooked;
+
+void ArmStreamWait(bool on) {
+    g_stream.armed = on && g_streamHooked && g_introStreamWait > 0;
+    g_stream.start = GetTickCount();
+    g_stream.worldAt = 0;
+    g_stream.cameraLogged = false;
+}
+
+// The boolean at the top of the Lua stack (L->top - 1); false if it isn't a boolean.
+bool TopBool(lua_State* L, bool* value) {
+    uint8_t* top = *(uint8_t**)((uint8_t*)L + 0x10);
+    if (top - Base(L) < 16) return false;
+    uint8_t* t = top - 16;
+    if (*(int*)(t + 8) != LUA_TBOOLEAN) return false;
+    *value = *(int*)t != 0;
+    return true;
+}
+
+int Hook_StreamWorld(lua_State* L) {
+    int n = g_streamWorld.original(L);
+    if (!g_stream.armed || n != 1) return n;
+    bool world;
+    if (!TopBool(L, &world) || !world) return n;  // the world itself is still streaming: the game keeps waiting
+    DWORD now = GetTickCount();
+    if (now - g_stream.start > 90000) {  // not the event's loading wait (safety): leave the game's answer alone
+        g_stream.armed = false;
+        return n;
+    }
+    if (!g_stream.worldAt) g_stream.worldAt = now ? now : 1;
+    // ask the camera world (pushes one boolean; the stack is put back as it was)
+    int top0 = lua_gettop_(L);
+    bool camera = true;
+    int m = g_streamCameraWorld.original(L);
+    if (m < 1 || !TopBool(L, &camera)) camera = true;  // unexpected result: don't hold the load
+    lua_settop_(L, top0);
+    DWORD waited = now - g_stream.worldAt;
+    if (!camera && waited < (DWORD)g_introStreamWait * 1000) {
+        if (!g_stream.cameraLogged) {
+            Log("loading: world streamed after %lu ms; waiting for the intro camera's area (up to %d s)",
+                (unsigned long)(g_stream.worldAt - g_stream.start), g_introStreamWait);
+            g_stream.cameraLogged = true;
+        }
+        *(int*)(*(uint8_t**)((uint8_t*)L + 0x10) - 16) = 0;  // report "not finished": the game polls again
+        return n;
+    }
+    if (!g_stream.cameraLogged)
+        Log("loading: world streamed after %lu ms; the intro camera's area was already streamed",
+            (unsigned long)(g_stream.worldAt - g_stream.start));
+    else if (camera)
+        Log("loading: intro camera's area streamed %lu ms after the world", (unsigned long)waited);
+    else
+        Log("loading: intro camera's area still not streamed after %d s - the intro starts anyway", g_introStreamWait);
+    g_stream.armed = false;
+    return n;
+}
+
+// Finds a native's registration site ("lea r8,[fn]; mov rcx,rbx; lea rdx,[name]") in [lo, hi) and checks it.
+bool FindRegistration(Binding& b, uintptr_t lo, uintptr_t hi) {
+    static uint8_t buf[0x10000 + 32];
+    for (uintptr_t a = lo; a < hi; a += 0x10000) {
+        size_t len = (hi - a < 0x10000 ? hi - a : 0x10000) + 22;
+        if (!SafeRead(g_base + a, buf, len)) continue;
+        for (size_t i = 0; i + 22 <= len; ++i) {
+            if (buf[i] != 0x4C || buf[i + 1] != 0x8D || buf[i + 2] != 0x05) continue;
+            int32_t d;
+            memcpy(&d, buf + i + 3, 4);
+            if (a + i + 7 + (intptr_t)d != b.fnRva) continue;
+            if (CheckRegistration(b.name, b.fnRva, a + i, false)) {
+                b.regRva = a + i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Length of one prologue instruction at p, or 0 if it isn't one of the simple forms below (no rip-relative
+// operand, no branch): push r / push r8-r15, mov/lea/arith r/m with register or [reg+disp] operands, grp1 imm.
+size_t PrologueInsnLen(const uint8_t* p) {
+    size_t i = ((p[0] & 0xF0) == 0x40) ? 1 : 0;  // REX
+    uint8_t op = p[i];
+    if (op >= 0x50 && op <= 0x57) return i + 1;  // push
+    auto modrm = [&](size_t at) -> size_t {      // modrm (+sib) (+disp) length; 0 = rip-relative / not expected
+        uint8_t m = p[at], mod = m >> 6, rm = m & 7;
+        size_t n = 1;
+        if (mod != 3 && rm == 4) ++n;
+        if (mod == 0 && rm == 5) return 0;
+        if (mod == 0 && rm == 4 && (p[at + 1] & 7) == 5) return 0;
+        if (mod == 1) n += 1;
+        if (mod == 2) n += 4;
+        return n;
+    };
+    size_t m;
+    switch (op) {
+        case 0x89: case 0x8B: case 0x8D: case 0x01: case 0x03: case 0x29: case 0x2B: case 0x31: case 0x33:
+        case 0x21: case 0x23: case 0x85:
+            m = modrm(i + 1);
+            return m ? i + 1 + m : 0;
+        case 0x83:
+            m = modrm(i + 1);
+            return m ? i + 1 + m + 1 : 0;
+        case 0x81:
+            m = modrm(i + 1);
+            return m ? i + 1 + m + 4 : 0;
+        default:
+            return 0;
+    }
+}
+
+// Hooks a Lua native: a jmp thunk through trampoline slot tslot; a plain function inline (whole instructions,
+// >= 5 bytes, copied to slots tslot..tslot+1, stub at sslot).
+bool HookNative(Binding& b, int tslot, int sslot) {
+    uint8_t code[32];
+    if (!SafeRead(g_base + b.fnRva, code, sizeof(code))) return false;
+    char hex[3 * 16 + 1];
+    for (int k = 0; k < 16; ++k) _snprintf(hex + 3 * k, 4, "%02X ", code[k]);
+    hex[3 * 16 - 1] = 0;
+    Log("intro streaming: %s at rva %X starts %s", b.name, (unsigned)b.fnRva, hex);
+    if (code[0] == 0xE9) return Install(b, tslot);
+    size_t stolen = 0;
+    while (stolen < 5) {
+        size_t n = PrologueInsnLen(code + stolen);
+        if (!n) {
+            Log("intro streaming: %s: unknown instruction at +%u - not hooked", b.name, (unsigned)stolen);
+            return false;
+        }
+        stolen += n;
+    }
+    if (stolen > 15) return false;
+    return InstallInline(b.name, b.fnRva, code, stolen, stolen, tslot, sslot, (void*)b.hook, (void**)&b.original);
+}
+
+bool InstallStreamWaitHook() {
+    // natives are registered close to their functions (e.g. StopTraffic 298400 at 2954D8); then the whole range
+    bool found = (FindRegistration(g_streamWorld, 0x280000, 0x2A0000) || FindRegistration(g_streamWorld, 0x100000, 0x2D00000)) &&
+                 (FindRegistration(g_streamCameraWorld, 0x280000, 0x2A0000) ||
+                  FindRegistration(g_streamCameraWorld, 0x100000, 0x2D00000));
+    if (!found) {
+        Log("intro streaming: HasFinishedStreamingWorld / HasFinishedStreamingCameraWorld not found as expected - not hooked");
+        return false;
+    }
+    {
+        uint8_t* f = (uint8_t*)(g_base + g_streamCameraWorld.fnRva);
+        if (f[0] == 0xE9) {
+            int32_t rel;
+            memcpy(&rel, f + 1, 4);
+            f = f + 5 + rel;
+        }
+        g_streamCameraWorld.original = (lua_CFunction)f;
+    }
+    if (!HookNative(g_streamWorld, kStreamWorldSlot, kStreamWorldSlot + 2)) return false;
+    Log("intro streaming: hooked (registration sites %X / %X)", (unsigned)g_streamWorld.regRva,
+        (unsigned)g_streamCameraWorld.regRva);
+    g_streamHooked = true;
+    return true;
+}
+
 int Hook_StopTraffic(lua_State* L) {
     ++E.number;
     E.slotCount = 0;
@@ -1469,6 +1679,7 @@ int Hook_StopTraffic(lua_State* L) {
             ModeLabel(g_mode), S.racers, S.cops, S.matchClass, S.racerColours);
         if (!InOnlineEvent()) PickOpponentsAtStart(L);
     }
+    ArmStreamWait(E.singleRace && !InOnlineEvent());
     return g_bindings[kStopTraffic].original(L);
 }
 
@@ -1871,6 +2082,43 @@ uintptr_t ResolveSet(uintptr_t handle, uint32_t wantId) {
     return p;
 }
 
+// v44: AI cop weapon timing by difficulty (seconds), for the weapons 4-7 of enum Weapon. Career racer HP cop sets
+// (CHALLENGEINSTANCES AI sets + per-cop sets, 29 sets): Recharge median spike 30, roadblock 45, heli 20, EMP 25;
+// UseDelay median spike 30, roadblock 30, heli 60, EMP 42.5. Medium is about the career median, Easy calmer,
+// Hard quicker.
+struct WeaponTiming {
+    float recharge, useDelay;
+};
+const WeaponTiming kCopWeaponTiming[kDifficultyCount][4] = {
+    //  CopSpikeStrip  CopEMP      RoadBlock    Helicopter
+    {{45, 90}, {45, 90}, {120, 90}, {60, 180}},  // Easy
+    {{30, 60}, {30, 60}, {60, 60}, {30, 120}},   // Medium
+    {{20, 30}, {20, 40}, {45, 30}, {20, 60}},    // Hard
+};
+
+// Writes Recharge / UseDelay / recharge flag of the cop weapons (4-7); 0 charges -> no recharge.
+bool WriteCopTiming(uintptr_t set, const int* charges, const WeaponTiming* t) {
+    uintptr_t data = 0;
+    if (!SafeRead(set + 0x10, &data, 8) || !data) return false;
+    for (int w = 4; w < kWeaponCount; ++w) {
+        uintptr_t sub = 0, sd = 0;
+        uint32_t h = 0;
+        if (!SafeRead(data + kWeaponFieldOffset[w], &sub, 8) || !sub || !SafeRead(sub + 0x18, &h, 4) || h != kHashWeapon ||
+            !SafeRead(sub + 0x10, &sd, 8) || !sd)
+            return false;
+        bool on = charges[w] > 0;
+        struct {
+            float recharge, useDelay;
+            uint8_t flag;
+        } v = {on ? t[w - 4].recharge : 0.0f, t[w - 4].useDelay, (uint8_t)(on ? 1 : 0)};
+        SIZE_T n1 = 0, n2 = 0;
+        if (!WriteProcessMemory(GetCurrentProcess(), (void*)(sd + 4), &v, 8, &n1) || n1 != 8 ||
+            !WriteProcessMemory(GetCurrentProcess(), (void*)(sd + 0xC), &v.flag, 1, &n2) || n2 != 1)
+            return false;
+    }
+    return true;
+}
+
 bool WriteCharges(uintptr_t set, const int* charges, int level) {
     uintptr_t data = 0;
     if (!SafeRead(set + 0x10, &data, 8) || !data) return false;
@@ -1913,6 +2161,14 @@ int Hook_WeaponsForCompetitor(lua_State* L) {
         } else {
             bool w1 = player && WriteCharges(player, own, c.weaponLevel);
             bool w2 = ai && WriteCharges(ai, charges, c.weaponLevel);
+            LONG d = g_eventDifficulty;
+            if (d < 0 || d >= kDifficultyCount) d = kMedium;
+            const WeaponTiming* t = kCopWeaponTiming[d];
+            bool w3 = ai && WriteCopTiming(ai, charges, t);
+            Log("weapons: AI cop timing (%s) recharge / use delay s: spike %.0f/%.0f emp %.0f/%.0f roadblock %.0f/%.0f "
+                "heli %.0f/%.0f%s",
+                kDifficultyNames[d], t[0].recharge, t[0].useDelay, t[1].recharge, t[1].useDelay, t[2].recharge,
+                t[2].useDelay, t[3].recharge, t[3].useDelay, !ai ? " - AI SET NOT LOADED" : w3 ? "" : " - WRITE FAILED");
             Log("weapons (%s, level %d): racers spike %d emp %d jammer %d turbo %d | cops spike %d emp %d roadblock %d heli %d"
                 " | player (%s side) gets its own side only%s%s%s",
                 kWeaponsModeNames[c.weaponsMode], c.weaponLevel, charges[0], charges[1], charges[2], charges[3], charges[4],
@@ -2798,6 +3054,7 @@ DWORD WINAPI Worker(LPVOID) {
     if (!InstallLoadingScreenHooks()) Log("event info not hooked - the loading screen keeps the event's own time, weather and class");
     if (!InstallPickerDetailsHook()) Log("picker details not hooked - the picker's details tab shows no weapon counts");
     if (!InstallLocationHook()) Log("event lists not hooked - the picker shows every mode");
+    if (!InstallStreamWaitHook()) Log("intro streaming not hooked - intros may show unstreamed ground with few cars");
     g_challengeDbOk = CheckBytes(kChallengeDbStateAt, kChallengeDbState, sizeof(kChallengeDbState)) &&
                       CheckBytes(kChallengeDbRootAt, kChallengeDbRoot, sizeof(kChallengeDbRoot));
     if (!g_challengeDbOk) Log("event records: challenge database: game code differs from the analysed build - AI count, medals and per-event settings are off");
@@ -2927,7 +3184,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 42 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 44 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
