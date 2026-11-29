@@ -41,6 +41,18 @@
 //     v48: the AI set's racer weapons get the same treatment (kRacerWeaponTiming), for the AI racers in a Cop Hot
 //     Pursuit (and in a racer Hot Pursuit with Custom racer charges). Career cop HP racer sets (40 sets) refill
 //     (median spike 30, EMP 20, jammer 40, turbo 57.5 s) and wait 15-57.5 s. The player set is still left alone.
+//     v49 (test): AI racers never fired racer weapons from the shared AI set, in either HP mode (user, 2026-11-29),
+//     while the cops use it. Career cop events arm their racers with per-racer sets (OpponentData SpecificWeapons;
+//     Crimewave's AI set has no racer weapons). So the loader now gets 2300100 as the per-car set of every AI
+//     racer (competitors 1..g_eventRacers); cops keep the AI set. Every set the racers' handles resolve to gets
+//     the charges and timing too, and each SetupWeaponAvailabilityForCompetitor(i) call is logged.
+//     v50: racer roles as in the career cop events, where each racer carries 1-2 weapon types (Crimewave: 4x EMP,
+//     2x spikes + turbo, 1x spikes + jammer). Racer i (1..R) gets role (i-1) % 3 - spikes + turbo, EMP,
+//     spikes + jammer - as its per-car set 2300102-2300104 (WEAPONS.BNDL v3). A role set gets the Custom
+//     counts of its own weapons only (0 for the rest), the level and the racer timing. The AI set 2300100 now only
+//     arms the cops. With every racer holding every weapon (v49), 7 racers fired EMPs non-stop.
+//     v51: small fields still carry every racer weapon: 1 racer = all four; 2 racers = spikes + turbo and
+//     EMP + jammer. 3+ racers keep the rotation. (The role sets are written at each launch, so no new sets.)
 //  6. Picker lists (v21). Each online location's event list is a GameDB record in GAMEPLAY.BNDL (schema 321665,
 //     hash 69322e6b, ids 744417-744428: one u32 array of event ids), which the picker reads through
 //     Location.Events / NumEvents. While the Single Race picker is in use, the helper writes the location's
@@ -205,6 +217,24 @@ const size_t kWeaponSetLoaderStolen = 15;  // mov [rsp+8],rbx; mov [rsp+18h],rbp
 const uint8_t kWeaponSetLoaderBody[] = {0x48, 0x89, 0x81, 0xE0, 0xBD, 0x00, 0x00};
 const uintptr_t kWeaponSetLoaderBodyAt = 0x380352;
 const uint32_t kOffWeaponsManager = 0x239E0, kOffPlayerSetHandle = 0xBDE0, kOffAiSetHandle = 0xBDF0;
+const uint32_t kOffVehicleSetHandles = 0xBE00, kVehicleSetHandleSize = 16;  // v49: per competitor i
+// v50: AI racer roles (per-car sets in WEAPONS.BNDL v3). Racer i (1..R) takes role (i - 1) % kRacerRoleCount.
+// Weapons by enum Weapon: 0 RacerSpikeStrip, 1 RacerEMP, 2 Jammer, 3 Overdrive (turbo).
+const int kRacerRoleCount = 3;
+const uint32_t kRacerRoleSet[kRacerRoleCount] = {2300102, 2300103, 2300104};
+const bool kRacerRoleWeapons[kRacerRoleCount][4] = {
+    {true, false, false, true},  // spikes + turbo
+    {false, true, false, false}, // EMP
+    {true, false, true, false},  // spikes + jammer
+};
+// v51: the racer weapons of a role for an event with `racers` AI racers - with 1 or 2 racers the roles in use
+// together still cover all four weapons (1: role 0 = all; 2: role 0 = spikes + turbo, role 1 = EMP + jammer).
+bool RacerRoleHas(int racers, int role, int weapon) {
+    if (racers <= 1) return true;
+    if (racers == 2 && role == 1) return weapon == 1 || weapon == 2;
+    return kRacerRoleWeapons[role][weapon];
+}
+int RacerRole(int competitor) { return (competitor - 1) % kRacerRoleCount; }
 const uintptr_t kRvaNullResource = 0x1287E30;  // the loader's "no resource" handle value
 const uint32_t kSingleRaceWeaponSet = 2300100;        // AI set
 const uint32_t kSingleRacePlayerWeaponSet = 2300101;  // player set (v30)
@@ -2125,8 +2155,18 @@ uint64_t Hook_WeaponSetLoader(uintptr_t mgr, uint32_t playerSet, uint32_t aiSet,
             kSingleRacePlayerWeaponSet, kSingleRaceWeaponSet);
         playerSet = kSingleRacePlayerWeaponSet;
         aiSet = kSingleRaceWeaponSet;
+        // v49 / v50: the AI racers (competitors 1..R) get a role set as their own per-car set, as the career cop
+        // events give their racers (AI racers ignore racer weapons in the AI set); the cops take the AI set
+        int racers = (int)g_eventRacers;
+        if (racers > 7) racers = 7;
         if (vehicleSets)
-            for (int i = 0; i < 8; ++i) vehicleSets[i] = 0;  // no per-car sets: every AI takes the AI set
+            for (int i = 0; i < 8; ++i) vehicleSets[i] = i >= 1 && i <= racers ? kRacerRoleSet[RacerRole(i)] : 0;
+        char roles[96] = "";
+        for (int i = 1; i <= racers; ++i) {
+            size_t n = strlen(roles);
+            _snprintf(roles + n, sizeof(roles) - 1 - n, "%s%d:%u", i > 1 ? " " : "", i, kRacerRoleSet[RacerRole(i)]);
+        }
+        Log("weapons: AI racer per-car sets %s; the cops take the AI set", racers > 0 ? roles : "(no racers)");
         InterlockedExchange(&g_weaponsWritten, 0);
     }
     return g_weaponSetLoaderOriginal(mgr, playerSet, aiSet, vehicleSets, patrol);
@@ -2219,6 +2259,10 @@ bool WriteCharges(uintptr_t set, const int* charges, int level) {
 
 // SetupWeaponAvailabilityForCompetitor(i): before the first one of a Single Race Hot Pursuit, write the charges.
 int Hook_WeaponsForCompetitor(lua_State* L) {
+    if (SingleRaceHotPursuit()) {  // v49: log every competitor that gets its weapons
+        int i = (lua_gettop_(L) >= 1 && lua_type_(L, 1) == LUA_TNUMBER) ? (int)lua_tonumber_(L, 1) : -1;
+        Log("weapons: SetupWeaponAvailabilityForCompetitor(%d)", i);
+    }
     if (SingleRaceHotPursuit() && !InterlockedExchange(&g_weaponsWritten, 1)) {
         Conditions c = SR_GetConditions();
         const int* charges = c.weaponsMode == kWeaponsCustom ? c.charges : kClassicCharges;
@@ -2246,6 +2290,25 @@ int Hook_WeaponsForCompetitor(lua_State* L) {
                 t[2].useDelay, t[3].recharge, t[3].useDelay, !ai ? " - AI SET NOT LOADED" : w3 ? "" : " - WRITE FAILED");
             const WeaponTiming* r = kRacerWeaponTiming[d];
             bool w4 = ai && WriteTiming(ai, charges, 0, r);
+            // v50: the AI racers' role sets: the role's own racer weapons (Custom / Classic counts), nothing else
+            int racers = (int)g_eventRacers;
+            if (racers > 7) racers = 7;
+            uintptr_t done[kRacerRoleCount] = {};
+            for (int i = 1; i <= racers; ++i) {
+                int role = RacerRole(i);
+                uintptr_t v = ResolveSet(mgr + kOffVehicleSetHandles + kVehicleSetHandleSize * i, kRacerRoleSet[role]);
+                if (!v) {
+                    Log("weapons: competitor %d: role set %u NOT LOADED (WEAPONS.BNDL v3 missing?)", i, kRacerRoleSet[role]);
+                    continue;
+                }
+                if (done[role] == v) continue;
+                done[role] = v;
+                int rc[kWeaponCount] = {};
+                for (int w = 0; w < 4; ++w) rc[w] = RacerRoleHas(racers, role, w) ? charges[w] : 0;
+                bool ok2 = WriteCharges(v, rc, c.weaponLevel) && WriteTiming(v, rc, 4, t) && WriteTiming(v, rc, 0, r);
+                Log("weapons: racer role %d of %d racers (set %u): spike %d emp %d jammer %d turbo %d%s", role + 1,
+                    racers, kRacerRoleSet[role], rc[0], rc[1], rc[2], rc[3], ok2 ? "" : " - WRITE FAILED");
+            }
             Log("weapons: AI racer timing (%s) recharge / use delay s: spike %.0f/%.0f emp %.0f/%.0f jammer %.0f/%.0f "
                 "turbo %.0f/%.0f%s",
                 kDifficultyNames[d], r[0].recharge, r[0].useDelay, r[1].recharge, r[1].useDelay, r[2].recharge,
@@ -3272,7 +3335,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 48 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 51 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
