@@ -38,6 +38,9 @@
 //     (kCopWeaponTiming). The set is a copy of the online set 744442 (no recharge, 15-30 s delays), so the cops
 //     used everything in the first minute or two; career cops refill (median 20-45 s) and wait 30-60 s.
 //     A cop weapon with 0 charges gets no recharge. Racer weapons and the player set are left as they are.
+//     v48: the AI set's racer weapons get the same treatment (kRacerWeaponTiming), for the AI racers in a Cop Hot
+//     Pursuit (and in a racer Hot Pursuit with Custom racer charges). Career cop HP racer sets (40 sets) refill
+//     (median spike 30, EMP 20, jammer 40, turbo 57.5 s) and wait 15-57.5 s. The player set is still left alone.
 //  6. Picker lists (v21). Each online location's event list is a GameDB record in GAMEPLAY.BNDL (schema 321665,
 //     hash 69322e6b, ids 744417-744428: one u32 array of event ids), which the picker reads through
 //     Location.Events / NumEvents. While the Single Race picker is in use, the helper writes the location's
@@ -2156,11 +2159,23 @@ const WeaponTiming kCopWeaponTiming[kDifficultyCount][4] = {
     {{20, 30}, {20, 40}, {45, 30}, {20, 60}},    // Hard
 };
 
-// Writes Recharge / UseDelay / recharge flag of the cop weapons (4-7); 0 charges -> no recharge.
-bool WriteCopTiming(uintptr_t set, const int* charges, const WeaponTiming* t) {
+// v48: AI racer weapon timing by difficulty (seconds), for the weapons 0-3 of enum Weapon. Career cop HP racer sets
+// (AI sets + per-racer sets of 33 events, 40 sets): Recharge median spike 30, EMP 20, jammer 40, turbo 57.5;
+// UseDelay median spike 20, EMP 15, jammer 42.5, turbo 57.5. Same scheme as the cops: Medium about the career
+// median (a little calmer), Easy calmer, Hard quicker.
+const WeaponTiming kRacerWeaponTiming[kDifficultyCount][4] = {
+    //  RacerSpikeStrip  RacerEMP  Jammer     Overdrive (turbo)
+    {{45, 90}, {40, 90}, {60, 90}, {90, 90}},  // Easy
+    {{30, 45}, {25, 45}, {40, 45}, {60, 60}},  // Medium
+    {{20, 25}, {15, 30}, {30, 30}, {45, 45}},  // Hard
+};
+
+// Writes Recharge / UseDelay / recharge flag of the 4 weapons first..first+3 (0-3 racer, 4-7 cop) from t[0..3];
+// 0 charges -> no recharge.
+bool WriteTiming(uintptr_t set, const int* charges, int first, const WeaponTiming* t) {
     uintptr_t data = 0;
     if (!SafeRead(set + 0x10, &data, 8) || !data) return false;
-    for (int w = 4; w < kWeaponCount; ++w) {
+    for (int w = first; w < first + 4; ++w) {
         uintptr_t sub = 0, sd = 0;
         uint32_t h = 0;
         if (!SafeRead(data + kWeaponFieldOffset[w], &sub, 8) || !sub || !SafeRead(sub + 0x18, &h, 4) || h != kHashWeapon ||
@@ -2170,7 +2185,7 @@ bool WriteCopTiming(uintptr_t set, const int* charges, const WeaponTiming* t) {
         struct {
             float recharge, useDelay;
             uint8_t flag;
-        } v = {on ? t[w - 4].recharge : 0.0f, t[w - 4].useDelay, (uint8_t)(on ? 1 : 0)};
+        } v = {on ? t[w - first].recharge : 0.0f, t[w - first].useDelay, (uint8_t)(on ? 1 : 0)};
         SIZE_T n1 = 0, n2 = 0;
         if (!WriteProcessMemory(GetCurrentProcess(), (void*)(sd + 4), &v, 8, &n1) || n1 != 8 ||
             !WriteProcessMemory(GetCurrentProcess(), (void*)(sd + 0xC), &v.flag, 1, &n2) || n2 != 1)
@@ -2224,11 +2239,17 @@ int Hook_WeaponsForCompetitor(lua_State* L) {
             LONG d = g_eventDifficulty;
             if (d < 0 || d >= kDifficultyCount) d = kMedium;
             const WeaponTiming* t = kCopWeaponTiming[d];
-            bool w3 = ai && WriteCopTiming(ai, charges, t);
+            bool w3 = ai && WriteTiming(ai, charges, 4, t);
             Log("weapons: AI cop timing (%s) recharge / use delay s: spike %.0f/%.0f emp %.0f/%.0f roadblock %.0f/%.0f "
                 "heli %.0f/%.0f%s",
                 kDifficultyNames[d], t[0].recharge, t[0].useDelay, t[1].recharge, t[1].useDelay, t[2].recharge,
                 t[2].useDelay, t[3].recharge, t[3].useDelay, !ai ? " - AI SET NOT LOADED" : w3 ? "" : " - WRITE FAILED");
+            const WeaponTiming* r = kRacerWeaponTiming[d];
+            bool w4 = ai && WriteTiming(ai, charges, 0, r);
+            Log("weapons: AI racer timing (%s) recharge / use delay s: spike %.0f/%.0f emp %.0f/%.0f jammer %.0f/%.0f "
+                "turbo %.0f/%.0f%s",
+                kDifficultyNames[d], r[0].recharge, r[0].useDelay, r[1].recharge, r[1].useDelay, r[2].recharge,
+                r[2].useDelay, r[3].recharge, r[3].useDelay, !ai ? " - AI SET NOT LOADED" : w4 ? "" : " - WRITE FAILED");
             Log("weapons (%s, level %d): racers spike %d emp %d jammer %d turbo %d | cops spike %d emp %d roadblock %d heli %d"
                 " | player (%s side) gets its own side only%s%s%s",
                 kWeaponsModeNames[c.weaponsMode], c.weaponLevel, charges[0], charges[1], charges[2], charges[3], charges[4],
@@ -3251,7 +3272,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 47 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 48 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
