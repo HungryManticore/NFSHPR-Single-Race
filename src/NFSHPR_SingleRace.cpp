@@ -1067,21 +1067,105 @@ void PlacePlayerLast(uintptr_t mgr) {
     Log("intro setup: player actor index %d -> %d%s", oldIdx, newIdx, ok2 ? "" : " - WRITE FAILED");
 }
 
+int CurrentEventNumber();
+uintptr_t g_introMgr;          // v52: the cutscene manager of the last intro setup (rcx)
+int g_introSetupEvent = -1;    // v52: the event (StopTraffic count) that setup ran in
+
 uint64_t Hook_IntroSetup(uintptr_t mgr, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
+    g_introMgr = mgr;
+    g_introSetupEvent = CurrentEventNumber();
     uint64_t r = g_introSetupOriginal(mgr, a2, a3, a4);
     if (g_mode == kRace) PlacePlayerLast(mgr);
     return r;
 }
 
-// Argument 1 = competitor index (Lua number). Hot Pursuit (either side, intro 278552): replaced by the intro slot.
+// v52: Hot Pursuit start positions from the actors that exist. GetCutsceneStartPosition(i) reads the start
+// actor of COMPETITOR i (mgr+0x1C20[i]); with fewer than 8 competitors the entries past the last one are null and
+// the game returns a default transform near the world origin. Up to v43 the fixed table g_hpSlot (built for 8
+// cars) sent e.g. the player of a 1 racer + 1 cop event to entry 7: the car was spawned near the origin, the
+// world streamed there, and the intro then showed the start area unstreamed (no ground, cars dropped and damaged)
+// on every route far from the origin (Vanishing Point, Hard Target; Do Look After It, 1.7 km away, was fine).
+// Now, at the first placement of an event, the bound actors (entry non-null, actor+0x110 == its competitor) are
+// sorted front to back along the player's start direction, and the AI racers (competitors 1..R) take the front
+// ones, the player the next, the cops the rest. If the layout isn't as expected, nothing is remapped (each car
+// keeps its own actor, which always exists).
+int g_hpMapEvent = -1;
+int g_hpMap[8];
+bool g_hpMapOk;
+
+void BuildHpMapFromActors() {
+    g_hpMapEvent = CurrentEventNumber();
+    g_hpMapOk = false;
+    for (int c = 0; c < 8; ++c) g_hpMap[c] = c;
+    uintptr_t mgr = g_introMgr;
+    if (!mgr || g_introSetupEvent != g_hpMapEvent) {
+        static int warned = -1;
+        if (warned != g_hpMapEvent) {
+            warned = g_hpMapEvent;
+            Log("start positions: the intro hasn't set up its actors for this event yet - each car keeps its own");
+        }
+        g_hpMapEvent = -1;  // try again at the next placement call
+        return;
+    }
+    uintptr_t actor[8];
+    if (!mgr || !SafeRead(mgr + kStartSlotArray, actor, sizeof(actor))) {
+        Log("start positions: intro actors not readable - each car keeps its own");
+        return;
+    }
+    int racers = (int)g_eventRacers, cops = g_mode == kCopPursuit ? 0 : (int)g_eventCops;
+    int n = 1 + racers + cops;
+    if (n < 1 || n > 8) { Log("start positions: %d competitors - each car keeps its own", n); return; }
+    float pos[8][3], dir[3] = {0, 0, 0};
+    for (int c = 0; c < n; ++c) {
+        int bound = -1;
+        if (!actor[c] || !SafeRead(actor[c] + 0x40, pos[c], sizeof(pos[c])) ||
+            !SafeRead(actor[c] + kActorCompetitor, &bound, 4) || bound != c) {
+            Log("start positions: competitor %d has no actor of its own (%d competitors) - each car keeps its own", c, n);
+            return;
+        }
+    }
+    if (!SafeRead(actor[0] + 0x30, dir, sizeof(dir))) return;
+    float len = __builtin_sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (!(len > 0.5f && len < 1.5f)) {
+        Log("start positions: player's start direction (%.2f, %.2f, %.2f) unexpected - each car keeps its own", dir[0], dir[1], dir[2]);
+        return;
+    }
+    // front to back = descending projection on the direction
+    int order[8];
+    float key[8];
+    for (int c = 0; c < n; ++c) {
+        order[c] = c;
+        key[c] = (pos[c][0] * dir[0] + pos[c][1] * dir[1] + pos[c][2] * dir[2]) / len;
+    }
+    for (int i = 1; i < n; ++i)
+        for (int j = i; j > 0 && key[order[j]] > key[order[j - 1]]; --j) {
+            int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
+        }
+    // AI racers 1..R front, player next, cops R+1.. behind
+    int k = 0;
+    for (int c = 1; c <= racers; ++c) g_hpMap[c] = order[k++];
+    g_hpMap[0] = order[k++];
+    for (int c = racers + 1; c < n; ++c) g_hpMap[c] = order[k++];
+    g_hpMapOk = true;
+    char buf[160];
+    int w = 0;
+    for (int i = 0; i < n && w < (int)sizeof(buf) - 24; ++i)
+        w += _snprintf(buf + w, sizeof(buf) - w, "%s%d (%.1f)", i ? ", " : "", order[i], key[order[i]] - key[order[0]]);
+    Log("start positions: %d competitors, actors front to back: %s", n, buf);
+}
+
+// Argument 1 = competitor index (Lua number). Hot Pursuit (either side, intro 278552): replaced by the competitor
+// whose actor this car takes (see above).
 void RemapCompetitor(lua_State* L, const char* what) {
     if (g_mode != kHotPursuit && g_mode != kCopPursuit) return;
     int c = CompetitorArg(L);
     if (c < 0 || c > 7) return;
-    int slot = g_hpSlot[c];
+    if (g_hpMapEvent != CurrentEventNumber()) BuildHpMapFromActors();
+    if (!g_hpMapOk) return;
+    int slot = g_hpMap[c];
     double nv = (double)slot;
     memcpy(Base(L), &nv, 8);
-    if (what) Log("%s: competitor %d -> slot %d", what, c, slot);
+    if (what) Log("%s: competitor %d -> actor of competitor %d", what, c, slot);
 }
 
 int Hook_CutscenePos(lua_State* L) {
@@ -1448,6 +1532,7 @@ struct EventState {
     int preCount;
 };
 EventState E;
+int CurrentEventNumber() { return E.number; }
 
 // The bundle's vehicle id of every OpponentData entry the helper has changed (records stay in memory, so the
 // next launch must pick from the original car, not from the previous pick).
@@ -3335,7 +3420,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 51 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 52 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
