@@ -117,6 +117,13 @@
 //     For Single Race events (not online) the helper answers GetChallengeParam("TrafficDensity") with
 //     [Traffic] Density (0-500 %); the key empty or missing = the event's own value. No overlay setting yet.
 //
+// 14. Difficulty values in the ini (v53, as the HP2010 port's helper 16.8): every value of the Easy / Medium / Hard
+//     presets - the balancing records' values, toughness, cop respawn, AI weapon timing - is in the ini,
+//     [Difficulty.<Race|HotPursuit|CopHotPursuit>.<D>] and [Difficulty.Weapons.<D>], re-read at every Single Race
+//     launch; the record values are written into the loaded records (balancing.inc). Hot Pursuit Hard now uses
+//     Medium's racer balancing (the 1st AI racer pulled away on Hard's own). [HotPursuit] CopRespawnTime moved into
+//     the difficulty sections.
+//
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
 
@@ -193,7 +200,7 @@ const int kOpponentColourSlot = 37;
 // Trampoline slot map (16 bytes each, page of 256): 0-10 Lua bindings, 11 balancing setup, 12-15 intro setup,
 // 16-19 weapon set loader, 20-23 competitor info update, 24-35 loading screen (3 inline hooks), 36 ResolveStringBinding,
 // 37 GetOpponentColourId, 40-43 language load, 44-47 location getter (trampoline + jmp), 48-51 location getter stub,
-// 56-58 intro streaming. Free: 38-39, 52-55, 59+.
+// 56-58 intro streaming, 38 IsRaceBalancingManagerReady (v53). Free: 39, 52-55, 59+.
 Binding g_streamWorld = {"HasFinishedStreamingWorld", 0x296630, 0, Hook_StreamWorld, nullptr};
 Binding g_streamCameraWorld = {"HasFinishedStreamingCameraWorld", 0x296740, 0, nullptr, nullptr};
 const int kStreamWorldSlot = 56;
@@ -948,6 +955,8 @@ void RestorePlayerSide() {
     Log("player side: back to %s (as before Single Race)%s", saved ? "cop" : "racer", ok ? "" : " - WRITE FAILED");
 }
 
+void LoadDifficultyIni();  // balancing.inc (v53)
+
 int Hook_SendCommandLink(lua_State* L) {
     size_t len = 0;
     const char* s = ArgString(L, &len);
@@ -975,6 +984,7 @@ int Hook_SendCommandLink(lua_State* L) {
             Conditions cond = SR_GetConditions();
             int difficulty = cond.difficulty;
             InterlockedExchange(&g_eventDifficulty, difficulty);
+            LoadDifficultyIni();   // v53: the difficulty values, re-read at every launch
             char ai[40];
             if (chosen == kModeHotPursuit) _snprintf(ai, sizeof(ai), "%d racers + %d cops", cond.hpRacers, cond.hpCops);
             else _snprintf(ai, sizeof(ai), "%d racers", cop ? cond.copRacers : cond.raceRacers);
@@ -1188,9 +1198,6 @@ struct OpponentSettings {
     int excludeCount;
 };
 OpponentSettings S;
-// ini [HotPursuit] CopRespawnTime (v33): seconds for every difficulty, or -1 = the difficulty's own (key empty)
-volatile LONG g_copRespawnOverride = -1;
-const int kCopRespawnMax = 3600;
 // v45: ini [Traffic] Density, percent (100 = normal traffic), or -1 = the event's own value (key empty / missing)
 volatile LONG g_trafficDensity = -1;
 const int kTrafficDensityMax = kTrafficPercentMax;  // v47: 500 (999 made traffic cars vanish and pop up; 1000 crashed)
@@ -1220,7 +1227,8 @@ const char kDefaultIni[] =
     "; Single Race events. Set in the overlay on the event picker (F5 or Select on the controller).\r\n"
     "; Mode: Race, HotPursuit (racer side), CopHotPursuit (cop side)\r\n"
     "Mode=Race\r\n"
-    "; Difficulty: Easy, Medium, Hard (AI balancing and car toughness from early / mid / late career events)\r\n"
+    "; Difficulty: Easy, Medium, Hard (AI balancing and car toughness from early / mid / late career events; every\r\n"
+    "; value of each is in the [Difficulty.*] sections at the end, added at the first start)\r\n"
     "Difficulty=Medium\r\n"
     "\r\n"
     "[Race]\r\n"
@@ -1232,9 +1240,6 @@ const char kDefaultIni[] =
     "; Cops: all start behind the pack.\r\n"
     "Racers=3\r\n"
     "Cops=4\r\n"
-    "; Seconds until a wrecked cop comes back (0-3600). Empty = the difficulty's own (Easy 60, Medium 60, Hard 90);\r\n"
-    "; a number here is used for all three difficulties.\r\n"
-    "CopRespawnTime=\r\n"
     "\r\n"
     "[Traffic]\r\n"
     "; Single Race events: traffic density in percent (0 = no traffic, 100 = normal, at most 500). Set in the overlay\r\n"
@@ -1456,27 +1461,7 @@ void LoadSettings() {
         }
     }
     S = s;
-    // cop respawn delay override (v33; an older ini: add the key, empty)
-    if (GetPrivateProfileStringW(L"HotPursuit", L"CopRespawnTime", L"\x01", t, 64, g_iniPath) == 1 && t[0] == 1) {
-        WritePrivateProfileStringW(L"HotPursuit", L"CopRespawnTime", L"", g_iniPath);
-        t[0] = 0;
-    }
-    {
-        const wchar_t* q = t;
-        while (*q == L' ' || *q == L'\t') ++q;
-        LONG secs = -1;
-        if (*q) {
-            long n = 0;
-            bool ok = true;
-            const wchar_t* d = q;
-            for (; *d >= L'0' && *d <= L'9'; ++d) n = n < 100000 ? n * 10 + (*d - L'0') : n;
-            while (*d == L' ' || *d == L'\t') ++d;
-            if (d == q || *d) ok = false;
-            if (!ok) Log("ini [HotPursuit] CopRespawnTime=%ls is not a whole number of seconds - the difficulty's own delay is used", q);
-            else secs = n > kCopRespawnMax ? kCopRespawnMax : n;
-        }
-        InterlockedExchange(&g_copRespawnOverride, secs);
-    }
+    // v53: the cop respawn delay is per difficulty ([Difficulty.HotPursuit.*] CopRespawnTime, balancing.inc)
     // v45: traffic density
     InterlockedExchange(&g_trafficDensity, ReadTrafficDensity(true));
     // v43: intro streaming wait (an older ini: add the section with the default)
@@ -2065,7 +2050,10 @@ const DifficultyPreset kHotPursuitPresets[kDifficultyCount] = {
     {"career Hot Pursuit 572362 (class 2)", 674399, 688501, 688502, 688454, 2.25f, 60.0f, 0.17f, {0.25f, 0.25f, 0.35f, 0.35f, 0.25f, 0.25f}},
     {"career Hot Pursuit 1070090 (class 3), cops 1070087", 1136024, 1136043, 1136006, 1136048, 4.0f, 60.0f, 0.2f,
      {0.3f, 0.38f, 0.38f, 0.38f, 0.3f, 0.38f}},
-    {"career Hot Pursuit 1070008 (class 5)", 1070059, 1070061, 1070063, 1070057, 4.0f, 90.0f, 0.35f, {0.5f, 0.5f, 0.45f, 0.45f, 0.5f, 0.5f}},
+    // v53: Hard keeps Hard's cops (1070057) and toughness but uses Medium's racer records (career 1070090, class 3):
+    // with Hard's own (1070059 / 1070061 / 1070063) the 1st AI racer pulled away (as in the HP2010 port, 16.6)
+    {"career Hot Pursuit 1070008 (class 5) cops, 1070090 (class 3) racers", 1136024, 1136043, 1136006, 1070057, 4.0f, 90.0f, 0.35f,
+     {0.5f, 0.5f, 0.45f, 0.45f, 0.5f, 0.5f}},
 };
 
 // Cop Hot Pursuit (v29): presets from career cop events (HPOfflineCop) of cop classes 2 / 3 / 5. Those events have no
@@ -2083,17 +2071,44 @@ const CopPursuitPreset kCopPursuitPresets[kDifficultyCount] = {
     {"career cop event 1070088 Crimewave (cop class 3)", 1136002, 1136036, 3.0f, {0.2f, 0.25f, 0.28f, 0.22f, 0.22f, 0.2f, 0.2f}},
     {"career cop event 1070007 Lockdown (cop class 5)", 1070032, 1070034, 3.0f, {0.36f, 0.33f, 0.33f, 0.31f, 0.31f, 0.29f, 0.29f}},
 };
+// v44: AI cop weapon timing by difficulty (seconds), for the weapons 4-7 of enum Weapon. Career racer HP cop sets
+// (CHALLENGEINSTANCES AI sets + per-cop sets, 29 sets): Recharge median spike 30, roadblock 45, heli 20, EMP 25;
+// UseDelay median spike 30, roadblock 30, heli 60, EMP 42.5. Medium is about the career median, Easy calmer,
+// Hard quicker.
+struct WeaponTiming {
+    float recharge, useDelay;
+};
+const WeaponTiming kCopWeaponTiming[kDifficultyCount][4] = {
+    //  CopSpikeStrip  CopEMP      RoadBlock    Helicopter
+    {{45, 90}, {45, 90}, {120, 90}, {60, 180}},  // Easy
+    {{30, 60}, {30, 60}, {60, 60}, {30, 120}},   // Medium
+    {{20, 30}, {20, 40}, {45, 30}, {20, 60}},    // Hard
+};
+
+// v48: AI racer weapon timing by difficulty (seconds), for the weapons 0-3 of enum Weapon. Career cop HP racer sets
+// (AI sets + per-racer sets of 33 events, 40 sets): Recharge median spike 30, EMP 20, jammer 40, turbo 57.5;
+// UseDelay median spike 20, EMP 15, jammer 42.5, turbo 57.5. Same scheme as the cops: Medium about the career
+// median (a little calmer), Easy calmer, Hard quicker.
+const WeaponTiming kRacerWeaponTiming[kDifficultyCount][4] = {
+    //  RacerSpikeStrip  RacerEMP  Jammer     Overdrive (turbo)
+    {{45, 90}, {40, 90}, {60, 90}, {90, 90}},  // Easy
+    {{30, 45}, {25, 45}, {40, 45}, {60, 60}},  // Medium
+    {{20, 25}, {15, 30}, {30, 30}, {45, 45}},  // Hard
+};
+
+#include "balancing.inc"
+
 const CopPursuitPreset* CurrentCopPreset() {
     if (g_mode != kCopPursuit || !SingleRaceEvent()) return nullptr;
     LONG d = g_eventDifficulty;
-    return &kCopPursuitPresets[d >= 0 && d < kDifficultyCount ? d : kMedium];
+    return &g_copPursuitPresets[d >= 0 && d < kDifficultyCount ? d : kMedium];
 }
 
 const DifficultyPreset* CurrentPreset() {
     if (!SingleRaceEvent() || g_mode == kCopPursuit) return nullptr;   // the cop side: CurrentCopPreset
     LONG d = g_eventDifficulty;
     if (d < 0 || d >= kDifficultyCount) d = kMedium;
-    return g_mode == kHotPursuit ? &kHotPursuitPresets[d] : &kRacePresets[d];
+    return g_mode == kHotPursuit ? &g_hotPursuitPresets[d] : &g_racePresets[d];
 }
 const char* CurrentDifficultyName() {
     LONG d = g_eventDifficulty;
@@ -2109,7 +2124,16 @@ Fn_BalancingSetup g_balancingSetupOriginal;
 
 uint64_t Hook_BalancingSetup(uintptr_t mgr, uint32_t race, uint32_t profile, uint32_t shortcuts, uint32_t cops,
                              uint32_t hpCops) {
+    LONG dd = g_eventDifficulty;
+    int d = dd >= 0 && dd < kDifficultyCount ? (int)dd : kMedium;
+    if (!SingleRaceEvent()) {
+        InterlockedExchange(&g_balPending, 0);
+        InterlockedIncrement(&g_balEvent);
+        RestoreBalancing("an event that is not a Single Race");   // v53: career events get the records' own values
+    }
     if (const CopPursuitPreset* q = CurrentCopPreset()) {
+        uint32_t ids[kBkCount] = {0, 0, q->shortcuts, 0, q->hpCops};
+        PrepareBalancing(mgr, kBmCopHotPursuit, d, ids);
         Log("difficulty %s (%s): balancing 0 / profile 0 / shortcuts %u / cops 0 / hot pursuit cops %u (event had %u / %u / "
             "%u / %u / %u)",
             CurrentDifficultyName(), q->source, q->shortcuts, q->hpCops, race, profile, shortcuts, cops, hpCops);
@@ -2124,6 +2148,8 @@ uint64_t Hook_BalancingSetup(uintptr_t mgr, uint32_t race, uint32_t profile, uin
         profile = p->profile;
         shortcuts = p->shortcuts;
         cops = p->cops;
+        uint32_t ids[kBkCount] = {race, profile, shortcuts, cops, 0};
+        PrepareBalancing(mgr, g_mode == kHotPursuit ? kBmHotPursuit : kBmRace, d, ids);
     }
     return g_balancingSetupOriginal(mgr, race, profile, shortcuts, cops, hpCops);
 }
@@ -2191,11 +2217,10 @@ int Hook_GetChallengeParam(lua_State* L) {
     } else if (hp && !strcmp(key, "AICopRespawnAfterWreckTime") && t == LUA_TNUMBER) {
         double was = lua_tonumber_(L, -1);
         lua_settop_(L, -2);
-        LONG over = g_copRespawnOverride;
-        double secs = over >= 0 ? (double)over : p->copRespawnSeconds;
+        double secs = p->copRespawnSeconds;
         lua_pushnumber_(L, secs);
-        Log("difficulty %s: AICopRespawnAfterWreckTime %.0f s (%s; event %.0f)", CurrentDifficultyName(), secs,
-            over >= 0 ? "ini CopRespawnTime" : "difficulty default", was);
+        Log("difficulty %s: AICopRespawnAfterWreckTime %.0f s (ini [Difficulty.HotPursuit.%s] CopRespawnTime; event %.0f)",
+            CurrentDifficultyName(), secs, CurrentDifficultyName(), was);
     } else if (hp && !strcmp(key, "UseDelayCopRespawn") && (t == LUA_TBOOLEAN || t == LUA_TNUMBER)) {
         lua_settop_(L, -2);
         if (t == LUA_TBOOLEAN) lua_pushboolean_(L, 1);
@@ -2270,31 +2295,6 @@ uintptr_t ResolveSet(uintptr_t handle, uint32_t wantId) {
     return p;
 }
 
-// v44: AI cop weapon timing by difficulty (seconds), for the weapons 4-7 of enum Weapon. Career racer HP cop sets
-// (CHALLENGEINSTANCES AI sets + per-cop sets, 29 sets): Recharge median spike 30, roadblock 45, heli 20, EMP 25;
-// UseDelay median spike 30, roadblock 30, heli 60, EMP 42.5. Medium is about the career median, Easy calmer,
-// Hard quicker.
-struct WeaponTiming {
-    float recharge, useDelay;
-};
-const WeaponTiming kCopWeaponTiming[kDifficultyCount][4] = {
-    //  CopSpikeStrip  CopEMP      RoadBlock    Helicopter
-    {{45, 90}, {45, 90}, {120, 90}, {60, 180}},  // Easy
-    {{30, 60}, {30, 60}, {60, 60}, {30, 120}},   // Medium
-    {{20, 30}, {20, 40}, {45, 30}, {20, 60}},    // Hard
-};
-
-// v48: AI racer weapon timing by difficulty (seconds), for the weapons 0-3 of enum Weapon. Career cop HP racer sets
-// (AI sets + per-racer sets of 33 events, 40 sets): Recharge median spike 30, EMP 20, jammer 40, turbo 57.5;
-// UseDelay median spike 20, EMP 15, jammer 42.5, turbo 57.5. Same scheme as the cops: Medium about the career
-// median (a little calmer), Easy calmer, Hard quicker.
-const WeaponTiming kRacerWeaponTiming[kDifficultyCount][4] = {
-    //  RacerSpikeStrip  RacerEMP  Jammer     Overdrive (turbo)
-    {{45, 90}, {40, 90}, {60, 90}, {90, 90}},  // Easy
-    {{30, 45}, {25, 45}, {40, 45}, {60, 60}},  // Medium
-    {{20, 25}, {15, 30}, {30, 30}, {45, 45}},  // Hard
-};
-
 // Writes Recharge / UseDelay / recharge flag of the 4 weapons first..first+3 (0-3 racer, 4-7 cop) from t[0..3];
 // 0 charges -> no recharge.
 bool WriteTiming(uintptr_t set, const int* charges, int first, const WeaponTiming* t) {
@@ -2367,13 +2367,13 @@ int Hook_WeaponsForCompetitor(lua_State* L) {
             bool w2 = ai && WriteCharges(ai, charges, c.weaponLevel);
             LONG d = g_eventDifficulty;
             if (d < 0 || d >= kDifficultyCount) d = kMedium;
-            const WeaponTiming* t = kCopWeaponTiming[d];
+            const WeaponTiming* t = g_copWeaponTiming[d];
             bool w3 = ai && WriteTiming(ai, charges, 4, t);
             Log("weapons: AI cop timing (%s) recharge / use delay s: spike %.0f/%.0f emp %.0f/%.0f roadblock %.0f/%.0f "
                 "heli %.0f/%.0f%s",
                 kDifficultyNames[d], t[0].recharge, t[0].useDelay, t[1].recharge, t[1].useDelay, t[2].recharge,
                 t[2].useDelay, t[3].recharge, t[3].useDelay, !ai ? " - AI SET NOT LOADED" : w3 ? "" : " - WRITE FAILED");
-            const WeaponTiming* r = kRacerWeaponTiming[d];
+            const WeaponTiming* r = g_racerWeaponTiming[d];
             bool w4 = ai && WriteTiming(ai, charges, 0, r);
             // v50: the AI racers' role sets: the role's own racer weapons (Custom / Classic counts), nothing else
             int racers = (int)g_eventRacers;
@@ -3276,7 +3276,9 @@ DWORD WINAPI Worker(LPVOID) {
         }
     if (!CheckBinding(g_opponentColour) || !Install(g_opponentColour, kOpponentColourSlot))
         Log("GetOpponentColourId not hooked - AI racers keep the event's colours");
+    LoadDifficultyIni();
     if (!InstallBalancingSetupHook()) Log("race balancing setup not hooked - Single Race events keep their own AI balancing");
+    else InstallBalancingReadyHook();
     if (!InstallIntroSetupHook()) Log("race intro setup not hooked - Races keep the player on pole");
     if (!InstallWeaponSetLoaderHook()) Log("weapon set loader not hooked - Hot Pursuits keep their own weapons");
     if (!InstallVmUpdateHook()) Log("competitor info update not hooked - intro name tags stay");
