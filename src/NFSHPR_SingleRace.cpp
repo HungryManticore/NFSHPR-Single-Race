@@ -60,6 +60,9 @@
 //     its Career starting point) over the array in memory and sets the count; from the main menu on (and so
 //     in the online lobby) the lists are restored exactly. A picked Single Race id is launched as the Race or
 //     Hot Pursuit of that route, as chosen in the overlay.
+//     v54: if GAMEPLAY.BNDL itself lists Single Race Race ids (update\GAMELOGIC\GAMEPLAY.BNDL written by the
+//     Single Race Event List Editor), those are the picker's entries and every other screen gets the list's online
+//     entries only; kPickerLists is then not used for that location.
 //  7. Intro name tags. The multiplayer intros show "<name> (<rank>)" ("AIAI (1)") over every car: the
 //     intro tag layout (UI/LAYOUTS 698864, text "Gamer Tag") is bound to CompetitorInfoVM.FullRank, a wide
 //     string at VM+0xE8 (pointer at VM+0x150) that the per-competitor VM update 0x2C4850 formats as
@@ -519,14 +522,25 @@ uint64_t Hook_VmUpdate(uintptr_t vm, uintptr_t gm, uintptr_t idx) {
 // ---- the picker's event lists
 const uint32_t kHashEventList = 0x69322E6B, kFirstOnlineList = 744417, kOnlineListCount = 12;
 const LONG kLayoutMainMenu = 461008;
+// v54: GAMEPLAY.BNDL may list the Single Race events itself (written by the Single Race Event List Editor, which
+// adds tracks): each location's record then holds its online events and its Single Race Race ids (2100000+n).
+// The picker gets the Single Race ids, every other screen the online ones. A record without Single Race ids (the
+// game's own GAMEPLAY.BNDL) works as before: the picker gets kPickerLists, other screens the original list.
+const uint32_t kMaxListIds = 256;
+inline bool IsSingleRaceListId(uint32_t id) { return id >= 2100000 && id < 2200000; }
 struct EventList {
-    const PickerList* single;  // the Single Race entries for this location
+    const PickerList* single;  // built-in Single Race entries for this location (fallback)
     uintptr_t array;  // u32 event ids
     uint32_t* countAt;
     uint32_t count;   // original
-    uint32_t ids[64]; // original order
-    uint32_t keep;    // Race / Hot Pursuit entries
-    bool filtered;    // the Single Race entries are written over it now
+    uint32_t ids[kMaxListIds]; // original order
+    uint32_t keep;    // Single Race entries the picker gets
+    const uint32_t* keepIds;
+    uint32_t onlineCount;      // v54: lists with Single Race ids - the online entries, in order
+    uint32_t online[kMaxListIds];
+    uint32_t srIds[kMaxListIds];
+    bool fromBundle;           // the Single Race entries come from GAMEPLAY.BNDL
+    int state;                 // in memory now: -1 the original list, 0 the online entries only, 1 the Single Race entries
 };
 EventList g_lists[kOnlineListCount];  // v42: filled one by one as the picker reads them (array != 0 = captured)
 volatile LONG g_listsFiltered;        // the picker wants the Single Race entries
@@ -547,13 +561,27 @@ bool ReadList(uintptr_t p, uint32_t listId, EventList& L) {
     uint32_t cnt = 0, es = 0;
     if (!SafeRead(p + 0x10, &data, 8) || data != p + 0x30) return false;
     if (!SafeRead(data, &arr, 8) || !SafeRead(data + 8, &cnt, 4) || !SafeRead(data + 12, &es, 4)) return false;
-    if (!arr || es != 4 || cnt == 0 || cnt > 64 || !SafeRead(arr, L.ids, 4 * cnt)) return false;
+    if (!arr || es != 4 || cnt == 0 || cnt > kMaxListIds || !SafeRead(arr, L.ids, 4 * cnt)) return false;
     L.array = arr;
     L.countAt = (uint32_t*)(data + 8);
     L.count = cnt;
     L.single = PickerListFor(listId);
-    // the Single Race entries are written over the array in place, so they must fit in it
-    L.keep = L.single && L.single->count <= cnt ? L.single->count : 0;
+    L.state = -1;
+    uint32_t nsr = 0, non = 0;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        if (IsSingleRaceListId(L.ids[i])) L.srIds[nsr++] = L.ids[i];
+        else L.online[non++] = L.ids[i];
+    }
+    L.fromBundle = nsr != 0;
+    L.onlineCount = non;
+    if (L.fromBundle) {
+        L.keep = nsr;
+        L.keepIds = L.srIds;
+    } else {
+        // the Single Race entries are written over the array in place, so they must fit in it
+        L.keep = L.single && L.single->count <= cnt ? L.single->count : 0;
+        L.keepIds = L.single ? L.single->ids : nullptr;
+    }
     return true;
 }
 
@@ -608,8 +636,10 @@ void CaptureList(uintptr_t p) {
             L = n;
             int captured = 0;
             for (const EventList& x : g_lists) captured += x.array != 0;
-            Log("event lists: list %u captured (%u entries, %u Single Race) - %d of %u", id, L.count, L.keep, captured, kOnlineListCount);
-            if (g_listsFiltered) FilterList(L, true);
+            Log("event lists: list %u captured (%u entries, %u Single Race%s) - %d of %u", id, L.count, L.keep,
+                L.fromBundle ? " from GAMEPLAY.BNDL" : "", captured, kOnlineListCount);
+            // a list with Single Race entries shows only its online ones outside the picker
+            if (g_listsFiltered || L.fromBundle) FilterList(L, g_listsFiltered != 0);
         }
     }
     LeaveCriticalSection(&g_listLock);
@@ -641,18 +671,21 @@ bool WriteMem(void* dst, const void* src, size_t n) {
 // One list: filter = true writes the Single Race entries over it and shortens the count; false puts the original
 // back. Only if it is still the list we read (count and first entry as we left them). Caller holds g_listLock.
 bool FilterList(EventList& L, bool filter) {
-    if (!L.array || L.filtered == filter) return true;
+    int want = filter ? 1 : L.fromBundle ? 0 : -1;
+    if (!L.array || L.state == want) return true;
     uint32_t cnt = 0, first = 0;
-    uint32_t expectCnt = L.filtered ? L.keep : L.count;
+    uint32_t expectCnt = L.state == 1 ? L.keep : L.state == 0 ? L.onlineCount : L.count;
     if (!SafeRead((uintptr_t)L.countAt, &cnt, 4) || cnt != expectCnt || !SafeRead(L.array, &first, 4)) return false;
     bool ok;
-    if (filter) {
-        if (!L.keep) return false;   // no layout for this list (never: checked at build time)
-        ok = WriteMem((void*)L.array, L.single->ids, 4 * L.keep) && WriteMem(L.countAt, &L.keep, 4);
+    if (want == 1) {
+        if (!L.keep || !L.keepIds) return false;   // no layout for this list (never: checked at build time)
+        ok = WriteMem((void*)L.array, L.keepIds, 4 * L.keep) && WriteMem(L.countAt, &L.keep, 4);
+    } else if (want == 0) {
+        ok = WriteMem((void*)L.array, L.online, 4 * L.onlineCount) && WriteMem(L.countAt, &L.onlineCount, 4);
     } else {
         ok = WriteMem((void*)L.array, L.ids, 4 * L.count) && WriteMem(L.countAt, &L.count, 4);
     }
-    if (ok) L.filtered = filter;
+    if (ok) L.state = want;
     return ok;
 }
 
@@ -3422,7 +3455,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 52 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 54 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
