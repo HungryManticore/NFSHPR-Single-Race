@@ -127,6 +127,19 @@
 //     Medium's racer balancing (the 1st AI racer pulled away on Hard's own). [HotPursuit] CopRespawnTime moved into
 //     the difficulty sections.
 //
+// 15. Cops in walls (v55, the HP2010 port's helper 16.9 / 16.11 fix; cops_safe.inc, coll.h). Racer Hot Pursuit only.
+//     a) Safe wreck respawn: the respawn placement 0x24A4B0 puts a wrecked cop on the race line ~250 m ahead of the
+//        leader with no collision check (guard rails, tunnel walls). Its teleport call (0x24A84E) now goes through a
+//        check against the map collision (SEACREST\TRK_UNIT*_GR.BNDL PolygonSoupLists): ground under the whole car,
+//        no wall / rail / object within 0.3 m, not water; else sideways shifts up to 3 m; else the placement is
+//        refused and the game retries as the spot moves on; after [HotPursuit] SafeCopRespawnMaxWait s (20) it is
+//        placed anyway. [HotPursuit] SafeCopRespawn=0 turns it off.
+//     b) Stuck-cop watchdog: cops the off-screen AI simulation leaves inside the geometry (no teleport involved) are
+//        re-placed at the nearest clear spot when they have been stuck for 3 s within 500 m of the player (the
+//        per-cop update, vtable slots 0xE170F0 / 0xE17190, is wrapped). [HotPursuit] StuckCopWatchdog=0 turns it off.
+//     Also v55: the weapon charges flag is cleared at every Single Race launch too (HP2010 16.10's fix; here the
+//     weapon set loader already cleared it, so a relaunch of the same event did write the charges).
+//
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
 
@@ -203,7 +216,7 @@ const int kOpponentColourSlot = 37;
 // Trampoline slot map (16 bytes each, page of 256): 0-10 Lua bindings, 11 balancing setup, 12-15 intro setup,
 // 16-19 weapon set loader, 20-23 competitor info update, 24-35 loading screen (3 inline hooks), 36 ResolveStringBinding,
 // 37 GetOpponentColourId, 40-43 language load, 44-47 location getter (trampoline + jmp), 48-51 location getter stub,
-// 56-58 intro streaming, 38 IsRaceBalancingManagerReady (v53). Free: 39, 52-55, 59+.
+// 56-58 intro streaming, 38 IsRaceBalancingManagerReady (v53), 52 respawn placement call (v55). Free: 39, 53-55, 59+.
 Binding g_streamWorld = {"HasFinishedStreamingWorld", 0x296630, 0, Hook_StreamWorld, nullptr};
 Binding g_streamCameraWorld = {"HasFinishedStreamingCameraWorld", 0x296740, 0, nullptr, nullptr};
 const int kStreamWorldSlot = 56;
@@ -1025,6 +1038,9 @@ int Hook_SendCommandLink(lua_State* L) {
             Log("event %u -> Single Race %s %u (mode chosen in the overlay), difficulty %s, AI %s; link \"%s\"", id,
                 ModeLabel(ModeOf(single)), single, kDifficultyNames[difficulty], ai, link);
             ApplyAICount(single, ModeOf(single), cond);
+            // v55: as the HP2010 port's 16.10 fix - every launch writes the weapon charges again, even when the same
+            // event is launched again (the weapon set loader hook clears the flag as well)
+            InterlockedExchange(&g_weaponsWritten, 0);
             InterlockedExchange(&g_launchedEvent, (LONG)single);
         } else if (Blocked(id)) {
             Log("event %u: mode not offered in Single Race, ignored", id);
@@ -1848,6 +1864,8 @@ bool InstallStreamWaitHook() {
     return true;
 }
 
+void SafeRespawnEventStart(bool hpSingleRace);  // cops_safe.inc (v55)
+
 int Hook_StopTraffic(lua_State* L) {
     ++E.number;
     E.slotCount = 0;
@@ -1863,6 +1881,7 @@ int Hook_StopTraffic(lua_State* L) {
         if (!InOnlineEvent()) PickOpponentsAtStart(L);
     }
     ArmStreamWait(E.singleRace && !InOnlineEvent());
+    SafeRespawnEventStart(g_mode == kHotPursuit && !InOnlineEvent());  // v55: racer Hot Pursuit only
     return g_bindings[kStopTraffic].original(L);
 }
 
@@ -2499,6 +2518,9 @@ bool Install(Binding& b, int slot) {
     FlushInstructionCache(GetCurrentProcess(), thunk, 5);
     return true;
 }
+
+// v55: safe cop respawn + stuck-cop watchdog (section 15)
+#include "cops_safe.inc"
 
 // Inline hook of the race intro setup: the first 15 bytes (no rip-relative operands) move to a trampoline.
 bool InstallIntroSetupHook() {
@@ -3319,6 +3341,7 @@ DWORD WINAPI Worker(LPVOID) {
     if (!InstallPickerDetailsHook()) Log("picker details not hooked - the picker's details tab shows no weapon counts");
     if (!InstallLocationHook()) Log("event lists not hooked - the picker shows every mode");
     if (!InstallStreamWaitHook()) Log("intro streaming not hooked - intros may show unstreamed ground with few cars");
+    InstallSafeRespawn();  // v55
     g_challengeDbOk = CheckBytes(kChallengeDbStateAt, kChallengeDbState, sizeof(kChallengeDbState)) &&
                       CheckBytes(kChallengeDbRootAt, kChallengeDbRoot, sizeof(kChallengeDbRoot));
     if (!g_challengeDbOk) Log("event records: challenge database: game code differs from the analysed build - AI count, medals and per-event settings are off");
@@ -3455,7 +3478,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 54 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 55 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;

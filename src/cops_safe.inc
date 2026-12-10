@@ -1,0 +1,657 @@
+// ===================================================================== safe cop respawn + stuck-cop watchdog (v55)
+// Port of the HP2010 helper's 16.9 / 16.11 fix (claude/hp2010-safe-respawn.md). Single Race racer Hot Pursuit only.
+//
+// 1. Safe wreck respawn. A wrecked cop comes back through 0x24A4B0 (per-cop respawn placement): it takes a point
+//    ~250 m ahead of the race leader on the race line, adds a sideways offset and places the cop with the teleport
+//    0x31A5C0 (world+0x31240, competitor, &pos, &dir, speed, byte, int) at 0x24A84E, followed by `mov al,1`. Nothing
+//    checks the point against the map, so cops appeared on guard rails and inside tunnel walls. On a 0 result the
+//    callers (0x249C71, 0x24A24B) leave the respawn phase as it is and call 0x24A4B0 again on the next update.
+//    v55: that call goes to SafeRespawnPlace (through trampoline slot 52) and the `mov al,1` becomes two NOPs, so
+//    0x24A4B0 returns SafeRespawnPlace's result. The spot is checked against the map collision
+//    (SEACREST\TRK_UNIT*_GR.BNDL PolygonSoupLists, coll.h - the HP2010 check, verified identical on 8000 spots):
+//    ground within 3 m of the race line height, not water, ground under all 9 footprint samples of a 4.8 x 2.0 m
+//    car, no wall / rail / object overlapping the car or closer than 0.3 m in the band 0.25-2 m above the ground
+//    (kerbs don't count; a roof overhead is allowed). If it fails, sideways shifts of +-0.75 ... +-3 m are tried
+//    (keeping the game's height above the ground); if none is clear the placement is refused and retried at most
+//    4 times a second, by when the spot ahead of the leader has moved on. After [HotPursuit] SafeCopRespawnMaxWait
+//    seconds (default 20) the cop is placed where the game wanted.
+// 2. Stuck-cop watchdog. Cops are also moved with no teleport by the off-screen AI simulation and become real cars
+//    again wherever it left them (in HP2010 one landed in a tunnel wall and stayed there). Each cop has a behaviour
+//    object (built by 0x25D3E0 at mgr+0xB90+8*i: class A vtable 0xE170E0, size 0x140, or class B vtable 0xE17180,
+//    size 0x108, chosen by competitor+0x880); its per-frame update is slot +0x10 (A: 0x248810, B: 0x249B70; this
+//    only). Both slots are wrapped: after the game's update, 4 times a second per cop, a cop within 500 m of the
+//    player that has moved less than 2 m in 3 s, is not wrecked, busted or waiting to respawn, and whose spot fails
+//    the check with a minimum clearance of 0 (overlapping, off the edge, no ground, water - merely touching a wall
+//    doesn't count) is put at the nearest spot that passes the normal check (sideways up to +-6 m, then up to
+//    +-30 m along the road), y = ground + 0.5, facing the road direction signed by the player's heading, speed 0,
+//    through the same teleport (as the TeleportVehicle native does). 10 s cooldown, at most 10 per cop and event.
+//    Jumps of more than 60 m within 600 m of the player are logged with their spot check.
+//    [HotPursuit] StuckCopWatchdog=0 turns this part off.
+// Object layout used (all checked against the code at start-up):
+//   cop behaviour object: +0x08 world (= [base+0x1279218]), +0x18 competitor, +0xF0 wrecked, +0xF1 busted.
+//   world: +0x6C04 local player; competitor i at +0x1170 + i*0xB50: +0x934 vehicle index (-1 = none),
+//          +0x9A1 in use, +0x9A2 cop; +0x239F8 -> respawn flags, bit 2 of byte +0xAA4+i = respawn pending;
+//          +0x31240 = the teleport's object.
+//   vehicle position (as GetVehiclePosition 0x296BB0): M = [[base+0x129C4C8]+8], entity = [base+0x1288A80 +
+//          8*([M+0x3108] + vehicle)], transform = entity->vfunc[+0x20](), position at +0x30.
+// Collision: an index of every unit's bounds (only each PolygonSoupList's 0x20-byte header is inflated) is built at
+// the first Single Race Hot Pursuit; the units around a spot are read and decompressed when needed (12 cached).
+// Everything runs on the game thread (inside the game's own cop update / respawn calls).
+#include "coll.h"
+#define Z_SOLO
+#include "zlib/zlib.h"
+
+namespace saferesp {
+
+const uintptr_t kRvaRespawnPlaceCall = 0x24A84E, kRvaTeleport = 0x31A5C0;
+const uint8_t kRespawnPlaceCall[] = {0xE8, 0x6D, 0xFD, 0x0C, 0x00, 0xB0, 0x01, 0xEB, 0x02, 0x32, 0xC0};
+const uint8_t kTeleportRelay[] = {0xE9, 0xAB, 0xE0, 0xB4, 0x02};              // jmp 0x2E68670
+const uintptr_t kRvaRespawnSysAt = 0x24A790;                                   // mov rcx,[rdi+8]; mov edx,[rdi+18h]; add rcx,31240h
+const uint8_t kRespawnSys[] = {0x48, 0x8B, 0x4F, 0x08, 0x8B, 0x57, 0x18, 0x48, 0x81, 0xC1, 0x40, 0x12, 0x03, 0x00};
+const uintptr_t kRvaIsCopAt = 0x244630;                                        // competitor +0x9A1 in use, +0x9A2 cop
+const uint8_t kIsCop[] = {0x48, 0x63, 0xC2, 0x48, 0x69, 0xD0, 0x50, 0x0B, 0x00, 0x00, 0x80, 0xBC, 0x0A, 0xA1, 0x09, 0x00,
+                          0x00, 0x00, 0x74, 0x09, 0x0F, 0xB6, 0x84, 0x0A, 0xA2, 0x09, 0x00, 0x00};
+const uintptr_t kRvaVehOfCompAt = 0x244CD0;                                    // competitor +0x934 vehicle index
+const uint8_t kVehOfComp[] = {0x45, 0x33, 0xC9, 0x48, 0x8D, 0x81, 0x34, 0x09, 0x00, 0x00};
+const uintptr_t kRvaPlayerIdxAt = 0x248566;                                    // mov rax,[rcx+8]; ...; mov edx,[rax+6C04h]
+const uint8_t kPlayerIdx[] = {0x48, 0x8B, 0x41, 0x08, 0x48, 0x8B, 0xD9, 0x8B, 0x90, 0x04, 0x6C, 0x00, 0x00};
+const uintptr_t kRvaPendingAt = 0x25A780;                                      // respawn pending: bit 2 of [m+0xAA4+i]
+const uint8_t kPending[] = {0x48, 0x63, 0xC2, 0x0F, 0xB6, 0x84, 0x08, 0xA4, 0x0A, 0x00, 0x00, 0xC0, 0xE8, 0x02, 0x24, 0x01, 0xC3};
+const uintptr_t kRvaEntityLookup = 0x1F4FB0;                                   // entity table [0x1288A80], base [M+0x3108]
+const uint8_t kEntityLookup[] = {0x48, 0x8B, 0x41, 0x08, 0x48, 0x8D, 0x0D, 0xC5, 0x3A, 0x09, 0x01, 0x8B, 0x80, 0x08,
+                                 0x31, 0x00, 0x00, 0x03, 0xC2, 0x48, 0x98, 0x48, 0x8B, 0x04, 0xC1, 0xC3};
+const uintptr_t kRvaVehPosAt = 0x296BEF;                                       // GetVehiclePosition: mgr global, vfunc +0x20, +0x30
+const uint8_t kVehPos[] = {0x48, 0x8B, 0x0D, 0xD2, 0x58, 0x00, 0x01, 0x8B, 0xD0, 0xE8, 0xB3, 0xE3, 0xF5, 0xFF, 0x48, 0x8B,
+                           0xC8, 0x48, 0x8B, 0x10, 0xFF, 0x52, 0x20, 0x33, 0xD2, 0x48, 0x8B, 0xCF, 0x0F, 0x10, 0x70, 0x30};
+const uintptr_t kRvaVehicleMgr = 0x129C4C8, kRvaEntityTable = 0x1288A80;
+const uintptr_t kRvaCopVtableA = 0xE170E0, kRvaCopUpdateA = 0x248810, kRvaCopVtableB = 0xE17180, kRvaCopUpdateB = 0x249B70;
+const uint8_t kCopUpdateA[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x80, 0xB9, 0xF1, 0x00, 0x00, 0x00, 0x00};
+const uint8_t kCopUpdateB[] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x49, 0x08,
+                               0x80, 0xBB, 0xF1, 0x00, 0x00, 0x00, 0x00};
+const int kRespawnStubSlot = 52;  // trampoline slot of the respawn call's stub (free before v55: 39, 52-55, 59+)
+
+const uint32_t kOffComp = 0x1170, kCompSize = 0xB50, kOffVehIdx = 0x934, kOffInUse = 0x9A1, kOffCop = 0x9A2;
+const uint32_t kOffPlayer = 0x6C04, kOffRespawnFlags = 0x239F8, kOffPendingFlags = 0xAA4, kOffTeleportSys = 0x31240;
+
+typedef uint8_t (*Fn_Teleport)(uintptr_t sys, int comp, float* pos, float* dir, float speed, uint8_t b, int c);
+typedef uint64_t (*Fn_CopUpdate)(uintptr_t self);
+typedef const float* (*Fn_Transform)(uintptr_t entity);
+
+bool g_on;                    // this event: safe respawn on
+bool g_watchdog;              // this event: watchdog on
+bool g_patched, g_wdHooked, g_vehOk;
+DWORD g_maxWaitMs = 20000;
+Fn_CopUpdate g_origUpdate[2];
+
+// ---------------------------------------------------------------- collision index / cache
+struct UnitInfo { wchar_t path[MAX_PATH]; float mn[2], mx[2]; };
+UnitInfo* g_units;
+int g_unitCount;
+bool g_indexTried, g_indexOk;
+
+struct CachedUnit { int unit; uint8_t* psl; size_t n; DWORD used; };
+const int kCacheMax = 12;
+CachedUnit g_cache[kCacheMax];
+coll::World g_world;
+bool g_worldOk;
+int g_worldUnits[64], g_worldUnitCount;
+
+struct CopWait { DWORD first, last; int tries; char why[64]; };
+CopWait g_wait[8];
+
+uint32_t Rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+void* ZAlloc(void*, unsigned items, unsigned size) { return calloc(items, size); }
+void ZFree(void*, void* p) { free(p); }
+
+// Reads the PolygonSoupList (type 0x60) of a TRK_UNIT bundle; headerOnly = inflate just the first 0x20 bytes.
+bool ReadPsl(const wchar_t* path, bool headerOnly, uint8_t** out, size_t* outN) {
+    *out = nullptr;
+    *outN = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    auto readAt = [&](uint64_t off, void* dst, DWORD n) {
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)off;
+        DWORD got = 0;
+        return SetFilePointerEx(f, li, nullptr, FILE_BEGIN) && ReadFile(f, dst, n, &got, nullptr) && got == n;
+    };
+    bool ok = false;
+    uint8_t h[0x30];
+    uint8_t* ents = nullptr;
+    uint8_t* raw = nullptr;
+    if (readAt(0, h, sizeof h) && !memcmp(h, "bnd2", 4)) {
+        uint32_t cnt = Rd32(h + 0x10), eoff = Rd32(h + 0x14), blk0 = Rd32(h + 0x18), flags = Rd32(h + 0x28);
+        if (cnt && cnt < 100000 && (ents = (uint8_t*)malloc((size_t)cnt * 0x50)) && readAt(eoff, ents, cnt * 0x50)) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const uint8_t* e = ents + (size_t)i * 0x50;
+                if (Rd32(e + 0x44) != 0x60) continue;
+                uint32_t usz = Rd32(e + 0x10) & 0x0FFFFFFF, dsz = Rd32(e + 0x20) & 0x0FFFFFFF, off = Rd32(e + 0x30);
+                if (!usz || usz > (64u << 20)) break;
+                bool z = (flags & 1) != 0;
+                uint32_t want = headerOnly ? (usz < 0x20 ? usz : 0x20) : usz;
+                uint32_t readN = z ? (headerOnly ? (dsz < 4096 ? dsz : 4096) : dsz) : want;
+                if (!(raw = (uint8_t*)malloc(readN ? readN : 1)) || !readAt((uint64_t)blk0 + off, raw, readN)) break;
+                if (!z) { *out = raw; raw = nullptr; *outN = want; ok = true; break; }
+                uint8_t* dst = (uint8_t*)malloc(want);
+                if (!dst) break;
+                z_stream zs;
+                memset(&zs, 0, sizeof zs);
+                zs.zalloc = ZAlloc;
+                zs.zfree = ZFree;
+                if (inflateInit(&zs) != Z_OK) { free(dst); break; }
+                zs.next_in = raw;
+                zs.avail_in = readN;
+                zs.next_out = dst;
+                zs.avail_out = want;
+                int r = inflate(&zs, headerOnly ? Z_SYNC_FLUSH : Z_FINISH);
+                inflateEnd(&zs);
+                if (zs.avail_out == 0 || r == Z_STREAM_END) { *out = dst; *outN = want - zs.avail_out; ok = true; }
+                else free(dst);
+                break;
+            }
+        }
+    }
+    free(ents);
+    free(raw);
+    CloseHandle(f);
+    return ok;
+}
+
+void BuildIndex() {
+    if (g_indexTried) return;
+    g_indexTried = true;
+    DWORD t0 = GetTickCount();
+    wchar_t game[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, game, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    if (wchar_t* s = wcsrchr(game, L'\\')) s[1] = 0;
+    wchar_t pat[MAX_PATH];
+    _snwprintf(pat, MAX_PATH, L"%lsSEACREST\\TRK_UNIT*_GR.BNDL", game);
+    pat[MAX_PATH - 1] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        Log("safe cop respawn: no SEACREST\\TRK_UNIT*_GR.BNDL found - spots are not checked");
+        return;
+    }
+    int cap = 0, bad = 0;
+    do {
+        if (g_unitCount == cap) {
+            cap = cap ? cap * 2 : 256;
+            UnitInfo* u = (UnitInfo*)realloc(g_units, sizeof(UnitInfo) * cap);
+            if (!u) break;
+            g_units = u;
+        }
+        UnitInfo& u = g_units[g_unitCount];
+        wchar_t upd[MAX_PATH];
+        _snwprintf(upd, MAX_PATH, L"%lsupdate\\SEACREST\\%ls", game, fd.cFileName);
+        upd[MAX_PATH - 1] = 0;
+        if (GetFileAttributesW(upd) != INVALID_FILE_ATTRIBUTES) wcscpy(u.path, upd);
+        else {
+            _snwprintf(u.path, MAX_PATH, L"%lsSEACREST\\%ls", game, fd.cFileName);
+            u.path[MAX_PATH - 1] = 0;
+        }
+        uint8_t* hdr = nullptr;
+        size_t hn = 0;
+        if (!ReadPsl(u.path, true, &hdr, &hn) || hn < 0x20) { ++bad; free(hdr); continue; }
+        float mn[4], mx[4];
+        memcpy(mn, hdr, 16);
+        memcpy(mx, hdr + 0x10, 16);
+        free(hdr);
+        u.mn[0] = mn[0]; u.mn[1] = mn[2]; u.mx[0] = mx[0]; u.mx[1] = mx[2];
+        ++g_unitCount;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    g_indexOk = g_unitCount > 0;
+    Log("safe cop respawn: collision index of %d map units (%d unreadable) built in %lu ms", g_unitCount, bad,
+        (unsigned long)(GetTickCount() - t0));
+}
+
+// Makes g_world hold every unit overlapping the rectangle; false if there is none.
+bool WorldFor(float x0, float z0, float x1, float z1) {
+    int need[64], nn = 0;
+    for (int i = 0; i < g_unitCount && nn < 64; ++i) {
+        const UnitInfo& u = g_units[i];
+        if (u.mx[0] >= x0 && u.mn[0] <= x1 && u.mx[1] >= z0 && u.mn[1] <= z1) need[nn++] = i;
+    }
+    if (!nn) return false;
+    if (g_worldOk && nn == g_worldUnitCount && !memcmp(need, g_worldUnits, sizeof(int) * nn)) return true;
+    DWORD t0 = GetTickCount();
+    int loaded = 0;
+    g_world.reset();
+    g_worldOk = false;
+    for (int k = 0; k < nn; ++k) {
+        int i = need[k];
+        CachedUnit* c = nullptr;
+        for (auto& e : g_cache) if (e.psl && e.unit == i) c = &e;
+        if (!c) {
+            uint8_t* p = nullptr;
+            size_t n = 0;
+            if (!ReadPsl(g_units[i].path, false, &p, &n)) {
+                Log("safe cop respawn: cannot read %ls", g_units[i].path);
+                continue;
+            }
+            CachedUnit* slot = nullptr;
+            for (auto& e : g_cache) if (!e.psl) { slot = &e; break; }
+            if (!slot) {  // evict the least recently used unit not needed now
+                for (auto& e : g_cache) {
+                    bool inUse = false;
+                    for (int q = 0; q < nn; ++q) if (need[q] == e.unit) inUse = true;
+                    if (!inUse && (!slot || e.used < slot->used)) slot = &e;
+                }
+                if (!slot) { free(p); continue; }
+                free(slot->psl);
+            }
+            slot->unit = i;
+            slot->psl = p;
+            slot->n = n;
+            c = slot;
+            ++loaded;
+        }
+        c->used = GetTickCount();
+        if (!g_world.addPsl(c->psl, c->n)) Log("safe cop respawn: collision of %ls not understood", g_units[i].path);
+    }
+    if (!g_world.buildGrid()) return false;
+    memcpy(g_worldUnits, need, sizeof(int) * nn);
+    g_worldUnitCount = nn;
+    g_worldOk = true;
+    DWORD ms = GetTickCount() - t0;
+    if (ms > 30) Log("safe cop respawn: collision for %d map unit(s) (%d read) ready in %lu ms", nn, loaded, (unsigned long)ms);
+    return true;
+}
+
+// Checks the car at (x, y, z) facing (dx, dz). gy = the ground height used.
+bool SpotClear(float x, float y, float z, float dx, float dz, float& gy, char* why, size_t whyN, float minClear = 0.3f) {
+    coll::Check c = coll::CheckSpot(g_world, x, y, z, dx, dz);
+    gy = c.gy;
+    if (!c.ground) { _snprintf(why, whyN, "no ground"); why[whyN - 1] = 0; return false; }
+    if (coll::Absf(c.gy - y) > 3.f) { _snprintf(why, whyN, "no ground near the race line height"); why[whyN - 1] = 0; return false; }
+    if ((c.surf & 0xFF) == 0x30) { _snprintf(why, whyN, "water"); why[whyN - 1] = 0; return false; }
+    if (c.fpGround < c.fpSamples) { _snprintf(why, whyN, "edge / drop under the car"); why[whyN - 1] = 0; return false; }
+    if (c.clearance <= 0.f) { _snprintf(why, whyN, "overlaps a wall / rail / object"); why[whyN - 1] = 0; return false; }
+    if (c.clearance < minClear) {
+        _snprintf(why, whyN, "%.2f m from a wall / rail / object", c.clearance);
+        why[whyN - 1] = 0;
+        return false;
+    }
+    return true;
+}
+
+bool Finite(float v) { return v == v && v < 1e30f && v > -1e30f; }
+
+}  // namespace saferesp
+
+// The respawn placement's teleport call (0x24A84E). Returns 1 = placed, 0 = refused (the game asks again).
+uint8_t SafeRespawnPlace(uintptr_t sys, int comp, float* pos, float* dir, float speed, uint8_t b, int c) {
+    using namespace saferesp;
+    Fn_Teleport tp = (Fn_Teleport)(g_base + kRvaTeleport);
+    auto place = [&]() -> uint8_t {
+        tp(sys, comp, pos, dir, speed, b, c);
+        if (comp >= 0 && comp < 8) g_wait[comp].first = 0, g_wait[comp].tries = 0;
+        return 1;
+    };
+    if (!g_on || !g_indexOk || !pos || !dir || comp < 0 || comp >= 8) return place();
+    float x = pos[0], y = pos[1], z = pos[2];
+    float dx = dir[0], dz = dir[2], L = coll::Sqrtf(dx * dx + dz * dz);
+    if (!(L > 1e-4f) || !Finite(x) || !Finite(y) || !Finite(z)) return place();
+    dx /= L;
+    dz /= L;
+    {   // while waiting, check at most 4 times a second (the game asks on every update)
+        CopWait& w = g_wait[comp];
+        DWORD now = GetTickCount();
+        if (w.first && now - w.first < g_maxWaitMs && now - w.last < 250) return 0;
+        w.last = now;
+    }
+    if (!WorldFor(x - 40, z - 40, x + 40, z + 40)) {
+        Log("cops: cop %d respawn at (%.0f, %.0f, %.0f): no collision data there - placed unchecked", comp, x, y, z);
+        return place();
+    }
+    // the spot, then sideways shifts (right = (dz, -dx))
+    static const float kShift[] = {0.f, 0.75f, -0.75f, 1.5f, -1.5f, 2.25f, -2.25f, 3.f, -3.f};
+    char why0[64] = "", why[64];
+    float gy0 = y, gy;
+    bool first = true;
+    for (float s : kShift) {
+        float sx = x + dz * s, sz = z - dx * s;
+        if (SpotClear(sx, y, sz, dx, dz, gy, why, sizeof why)) {
+            if (!first) {
+                pos[0] = sx;
+                pos[2] = sz;
+                pos[1] = gy + (y - gy0);  // keep the game's height above the ground
+            }
+            CopWait& w = g_wait[comp];
+            if (w.first)
+                Log("cops: cop %d respawn placed after %.1f s of waiting (%d refusals; first refused: %s)", comp,
+                    (GetTickCount() - w.first) / 1000.f, w.tries, w.why);
+            if (s != 0.f)
+                Log("cops: cop %d respawn spot (%.0f, %.0f, %.0f): %s - moved %.2f m sideways to a clear spot", comp, x, y, z, why0, s);
+            else if (!w.first)
+                Log("cops: cop %d respawn spot (%.0f, %.0f, %.0f) checked: clear", comp, x, y, z);
+            return place();
+        }
+        if (first) {
+            strcpy(why0, why);
+            gy0 = coll::Absf(gy - y) <= 3.f ? gy : y;
+            first = false;
+        }
+    }
+    // nothing clear: refuse (the game tries again on its next update), up to the time limit
+    CopWait& w = g_wait[comp];
+    DWORD now = GetTickCount();
+    if (!w.first) {
+        w.first = now ? now : 1;
+        w.tries = 0;
+        Log("cops: cop %d respawn spot (%.0f, %.0f, %.0f) refused: %s; no clear spot within 3 m sideways - waiting for a "
+            "better one (up to %lu s)", comp, x, y, z, why0, (unsigned long)(g_maxWaitMs / 1000));
+    }
+    if (!w.tries) { _snprintf(w.why, sizeof w.why, "%s", why0); w.why[sizeof w.why - 1] = 0; }
+    ++w.tries;
+    if (now - w.first >= g_maxWaitMs) {
+        Log("cops: cop %d respawn placed anyway after %.1f s (%d refusals) at (%.0f, %.0f, %.0f): %s", comp,
+            (now - w.first) / 1000.f, w.tries, x, y, z, why0);
+        return place();
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- stuck-cop watchdog
+namespace saferesp {
+
+struct Watch {
+    DWORD lastSample, stillSince, cooldownUntil;
+    float x, y, z, sx, sy, sz;
+    bool have;
+    int fixes;
+    bool gaveUpLogged;
+    bool placed;            // re-placed by the watchdog at (px, pz) facing (phx, phz)
+    float px, pz, phx, phz;
+};
+Watch g_watch[8];
+float g_plx, g_ply, g_plz, g_phx, g_phz = 1;  // player position sample / heading (unit, xz)
+float g_pl0x, g_pl0z;                          // the player's first position in this event
+bool g_plHave, g_pl0Have, g_started;
+DWORD g_plt;
+int g_wdEvent = -1;
+LONG g_updCalls;
+DWORD g_wdT0, g_eventT0;
+bool g_wdCountLogged;
+uintptr_t g_worldSeen;
+
+// Position of vehicle veh (as GetVehiclePosition).
+bool VehiclePos(int veh, float* out) {
+    if (!g_vehOk || veh < 0 || veh >= 256) return false;
+    uintptr_t G = 0, M = 0, ent = 0, vt = 0, fn = 0;
+    int32_t baseIdx = 0;
+    if (!SafeRead(g_base + kRvaVehicleMgr, &G, 8) || !G || !SafeRead(G + 8, &M, 8) || !M ||
+        !SafeRead(M + 0x3108, &baseIdx, 4) || baseIdx < 0 || baseIdx > 0x100000 ||
+        !SafeRead(g_base + kRvaEntityTable + 8 * ((uintptr_t)baseIdx + veh), &ent, 8) || !ent ||
+        !SafeRead(ent, &vt, 8) || !vt || !SafeRead(vt + 0x20, &fn, 8) || fn < g_base || fn >= g_base + 0x1C000000)
+        return false;
+    const float* m = ((Fn_Transform)fn)(ent);
+    float p[4];
+    if (!m || !SafeRead((uintptr_t)m + 0x30, p, 16) || !Finite(p[0]) || !Finite(p[1]) || !Finite(p[2])) return false;
+    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+    return true;
+}
+
+struct Comp { bool ok, cop; int veh; float x, y, z; };
+
+bool ReadComp(uintptr_t world, int i, Comp& c) {
+    memset(&c, 0, sizeof c);
+    if (i < 0 || i >= 8) return false;
+    uintptr_t p = world + kOffComp + (uintptr_t)i * kCompSize;
+    uint8_t inUse = 0, cop = 0;
+    int32_t veh = -1;
+    if (!SafeRead(p + kOffInUse, &inUse, 1) || !inUse || !SafeRead(p + kOffCop, &cop, 1) || !SafeRead(p + kOffVehIdx, &veh, 4) ||
+        veh < 0)
+        return false;
+    float pos[3];
+    if (!VehiclePos(veh, pos)) return false;
+    c.ok = true; c.cop = cop != 0; c.veh = veh; c.x = pos[0]; c.y = pos[1]; c.z = pos[2];
+    return true;
+}
+
+float Secs() { return (GetTickCount() - g_eventT0) / 1000.f; }
+
+// heading for the check / placement: the road direction at the spot, signed like the player's heading
+void Heading(float x, float y, float z, float& hx, float& hz) {
+    hx = g_phx;
+    hz = g_phz;
+    float dx = g_phx, dz = g_phz;
+    if (coll::RoadDirection(g_world, x, y, z, dx, dz)) {
+        float L = coll::Sqrtf(dx * dx + dz * dz);
+        if (L > 1e-4f) { hx = dx / L; hz = dz / L; }
+    }
+}
+
+void Watchdog(uintptr_t self) {
+    int comp = -1;
+    uintptr_t world = 0;
+    if (!SafeRead(self + 0x18, &comp, 4) || comp < 0 || comp >= 8 || !SafeRead(self + 8, &world, 8) || !world) return;
+    DWORD now = GetTickCount();
+    if (g_wdEvent != E.number) {
+        g_wdEvent = E.number;
+        memset(g_watch, 0, sizeof g_watch);
+        g_plHave = g_pl0Have = g_started = false;
+        g_updCalls = 0;
+        g_wdT0 = now;
+        g_wdCountLogged = false;
+        if (world != g_worldSeen) {
+            uintptr_t global = 0;
+            SafeRead(g_base + 0x1279218, &global, 8);
+            Log("cops: stuck-cop watchdog: cop object world %p%s", (void*)world, global == world ? "" : " (differs from the race world global)");
+            g_worldSeen = world;
+        }
+    }
+    ++g_updCalls;
+    if (!g_wdCountLogged && now - g_wdT0 >= 10000) {
+        g_wdCountLogged = true;
+        Log("cops: stuck-cop watchdog: cop updates ran %ld times in the first 10 s of event %d (all cops)", (long)g_updCalls, E.number);
+    }
+    int player = -1;
+    if (!SafeRead(world + kOffPlayer, &player, 4) || player < 0 || player >= 8 || player == comp) return;
+    Comp P;
+    if (now - g_plt >= 250) {  // player heading from its movement; the race counts as started once he has moved 30 m
+        if (ReadComp(world, player, P)) {
+            if (g_plHave) {
+                float dx = P.x - g_plx, dz = P.z - g_plz, L = coll::Sqrtf(dx * dx + dz * dz);
+                if (L > 2.f && L < 60.f) { g_phx = dx / L; g_phz = dz / L; }
+            }
+            if (!g_pl0Have) { g_pl0x = P.x; g_pl0z = P.z; g_pl0Have = true; }
+            else if (!g_started) {
+                float dx = P.x - g_pl0x, dz = P.z - g_pl0z;
+                if (dx * dx + dz * dz > 900.f) g_started = true;
+            }
+            g_plx = P.x; g_ply = P.y; g_plz = P.z;
+            g_plHave = true;
+            g_plt = now;
+        }
+    }
+    Watch& w = g_watch[comp];
+    if (now - w.lastSample < 250) return;
+    w.lastSample = now;
+    uint8_t wrecked = 0, busted = 0, pend = 0;
+    uintptr_t flags = 0;
+    SafeRead(self + 0xF0, &wrecked, 1);
+    SafeRead(self + 0xF1, &busted, 1);
+    if (SafeRead(world + kOffRespawnFlags, &flags, 8) && flags) SafeRead(flags + kOffPendingFlags + comp, &pend, 1);
+    Comp c;
+    if (wrecked || busted || (pend & 4) || !ReadComp(world, comp, c) || !c.cop || !ReadComp(world, player, P)) {
+        w.have = false;
+        return;
+    }
+    float dpx = c.x - P.x, dpy = c.y - P.y, dpz = c.z - P.z, dp = coll::Sqrtf(dpx * dpx + dpy * dpy + dpz * dpz);
+    bool jumped = false;
+    if (w.have) {
+        float dx = c.x - w.x, dy = c.y - w.y, dz = c.z - w.z;
+        jumped = coll::Sqrtf(dx * dx + dy * dy + dz * dz) > 60.f;
+    }
+    w.x = c.x; w.y = c.y; w.z = c.z;
+    w.have = true;
+    if (!g_started) { w.stillSince = now; w.sx = c.x; w.sy = c.y; w.sz = c.z; return; }
+    if (jumped && dp < 600.f && WorldFor(c.x - 50, c.z - 50, c.x + 50, c.z + 50)) {
+        float hx, hz, gy;
+        char why[64];
+        Heading(c.x, c.y, c.z, hx, hz);
+        bool ok = SpotClear(c.x, c.y, c.z, hx, hz, gy, why, sizeof why);
+        Log("cops: %6.1f s  cop %d jumped (no teleport) to (%.1f, %.1f, %.1f), %.0f m from the player: %s%s", Secs(), comp, c.x,
+            c.y, c.z, dp, ok ? "spot clear" : "spot NOT clear: ", ok ? "" : why);
+    }
+    float mx = c.x - w.sx, my = c.y - w.sy, mz = c.z - w.sz;
+    if (coll::Sqrtf(mx * mx + my * my + mz * mz) > 2.f) {
+        w.stillSince = now; w.sx = c.x; w.sy = c.y; w.sz = c.z;
+        return;
+    }
+    if (now - w.stillSince < 3000 || (int)(now - w.cooldownUntil) < 0 || dp > 500.f || w.fixes >= 10) return;
+    if (!WorldFor(c.x - 50, c.z - 50, c.x + 50, c.z + 50)) return;
+    float hx, hz, gy;
+    char why[64];
+    Heading(c.x, c.y, c.z, hx, hz);
+    if (w.placed && (c.x - w.px) * (c.x - w.px) + (c.z - w.pz) * (c.z - w.pz) < 2.25f) {
+        hx = w.phx;  // still where the watchdog put it: check it the way it was placed (the road direction can
+        hz = w.phz;  // differ there, and a car checked at another angle can "overlap" a wall it is parallel to)
+    }
+    // stuck = overlapping the geometry (touching a wall after a crash is not enough), off the edge, no ground, water
+    if (SpotClear(c.x, c.y, c.z, hx, hz, gy, why, sizeof why, 0.f)) {  // stopped, but not inside anything: leave it
+        w.cooldownUntil = now + 5000;
+        return;
+    }
+    // stuck in the geometry: nearest clear spot (sideways first, then along the road)
+    static const float kSide[] = {0.f, 0.75f, -0.75f, 1.5f, -1.5f, 2.25f, -2.25f, 3.f, -3.f, 4.f, -4.f, 5.f, -5.f, 6.f, -6.f};
+    static const float kAlong[] = {0.f, 6.f, -6.f, 12.f, -12.f, 20.f, -20.f, 30.f, -30.f};
+    char why2[64];
+    for (float a : kAlong) {
+        for (float s : kSide) {
+            if (a == 0.f && s == 0.f) continue;
+            float x = c.x + hx * a + hz * s, z = c.z + hz * a - hx * s, g2;
+            if (!SpotClear(x, c.y, z, hx, hz, g2, why2, sizeof why2)) continue;
+            alignas(16) float pos[4] = {x, g2 + 0.5f, z, 1.f};
+            alignas(16) float dir[4] = {hx, 0.f, hz, 0.f};
+            Log("cops: %6.1f s  cop %d STUCK for %.1f s at (%.1f, %.1f, %.1f), %.0f m from the player: %s - re-placed %.1f m along "
+                "the road, %.1f m sideways, at (%.1f, %.1f, %.1f)", Secs(), comp, (now - w.stillSince) / 1000.f, c.x, c.y, c.z,
+                dp, why, a, s, pos[0], pos[1], pos[2]);
+            ((Fn_Teleport)(g_base + kRvaTeleport))(world + kOffTeleportSys, comp, pos, dir, 0.f, 0, 0);
+            ++w.fixes;
+            w.placed = true;
+            w.px = x; w.pz = z; w.phx = hx; w.phz = hz;
+            w.cooldownUntil = now + 10000;
+            w.stillSince = now;
+            w.have = false;
+            return;
+        }
+    }
+    if (!w.gaveUpLogged) {
+        w.gaveUpLogged = true;
+        Log("cops: %6.1f s  cop %d STUCK at (%.1f, %.1f, %.1f): %s - no clear spot within 30 m, left where it is", Secs(), comp,
+            c.x, c.y, c.z, why);
+    }
+    w.cooldownUntil = now + 5000;
+}
+
+}  // namespace saferesp
+
+uint64_t Hook_CopUpdateA(uintptr_t self) {
+    uint64_t r = saferesp::g_origUpdate[0](self);
+    if (saferesp::g_on && saferesp::g_watchdog && saferesp::g_indexOk) saferesp::Watchdog(self);
+    return r;
+}
+uint64_t Hook_CopUpdateB(uintptr_t self) {
+    uint64_t r = saferesp::g_origUpdate[1](self);
+    if (saferesp::g_on && saferesp::g_watchdog && saferesp::g_indexOk) saferesp::Watchdog(self);
+    return r;
+}
+
+// Called at every StopTraffic (event start).
+void SafeRespawnEventStart(bool hpSingleRace) {
+    using namespace saferesp;
+    memset(g_wait, 0, sizeof g_wait);
+    g_eventT0 = GetTickCount();
+    bool want = hpSingleRace && GetPrivateProfileIntW(L"HotPursuit", L"SafeCopRespawn", 1, g_iniPath) != 0;
+    int wait = (int)GetPrivateProfileIntW(L"HotPursuit", L"SafeCopRespawnMaxWait", 20, g_iniPath);
+    g_maxWaitMs = (DWORD)(wait < 0 ? 0 : wait > 600 ? 600 : wait) * 1000;
+    g_watchdog = GetPrivateProfileIntW(L"HotPursuit", L"StuckCopWatchdog", 1, g_iniPath) != 0;
+    if (want && g_patched) BuildIndex();
+    g_on = want && g_patched;
+    if (!hpSingleRace) return;
+    if (!want) Log("cops: safe respawn off ([HotPursuit] SafeCopRespawn=0)");
+    else if (!g_patched) Log("cops: safe respawn not available (respawn placement not patched)");
+    else if (g_indexOk) Log("cops: safe respawn on (spots checked against the collision; wait up to %lu s)", (unsigned long)(g_maxWaitMs / 1000));
+    else Log("cops: safe respawn on, but no collision data - spots are not checked");
+    if (g_on)
+        Log("cops: stuck-cop watchdog %s", !g_watchdog ? "off ([HotPursuit] StuckCopWatchdog=0)"
+                                          : !g_wdHooked ? "not available (cop update not hooked)"
+                                          : !g_vehOk ? "not available (vehicle positions not readable)"
+                                                     : "on ([HotPursuit] StuckCopWatchdog=0 turns it off)");
+}
+
+bool PatchPtr(uintptr_t at, uintptr_t value) {
+    DWORD old;
+    if (!VirtualProtect((void*)at, 8, PAGE_READWRITE, &old)) return false;
+    memcpy((void*)at, &value, 8);
+    VirtualProtect((void*)at, 8, old, &old);
+    return true;
+}
+
+void WriteStub(int slot, void* target) {
+    uint8_t* s = g_tramp + 16 * slot;  // jmp [rip+0]; dq target
+    s[0] = 0xFF;
+    s[1] = 0x25;
+    memset(s + 2, 0, 4);
+    uintptr_t t = (uintptr_t)target;
+    memcpy(s + 6, &t, 8);
+}
+
+void InstallSafeRespawn() {
+    using namespace saferesp;
+    // ini keys (added with their defaults when missing)
+    wchar_t t[16];
+    if (!GetPrivateProfileStringW(L"HotPursuit", L"SafeCopRespawn", L"", t, 16, g_iniPath))
+        WritePrivateProfileStringW(L"HotPursuit", L"SafeCopRespawn", L"1", g_iniPath);
+    if (!GetPrivateProfileStringW(L"HotPursuit", L"SafeCopRespawnMaxWait", L"", t, 16, g_iniPath))
+        WritePrivateProfileStringW(L"HotPursuit", L"SafeCopRespawnMaxWait", L"20", g_iniPath);
+    if (!GetPrivateProfileStringW(L"HotPursuit", L"StuckCopWatchdog", L"", t, 16, g_iniPath))
+        WritePrivateProfileStringW(L"HotPursuit", L"StuckCopWatchdog", L"1", g_iniPath);
+    // 1. the respawn placement's teleport call
+    bool ok = CheckBytes(kRvaRespawnPlaceCall, kRespawnPlaceCall, sizeof kRespawnPlaceCall) &&
+              CheckBytes(kRvaTeleport, kTeleportRelay, sizeof kTeleportRelay) &&
+              CheckBytes(kRvaRespawnSysAt, kRespawnSys, sizeof kRespawnSys);
+    if (ok) {
+        WriteStub(kRespawnStubSlot, (void*)&SafeRespawnPlace);
+        uint8_t* p = (uint8_t*)(g_base + kRvaRespawnPlaceCall);
+        uint8_t patch[7];
+        patch[0] = 0xE8;
+        int32_t rel = (int32_t)((intptr_t)(g_tramp + 16 * kRespawnStubSlot) - (intptr_t)(p + 5));
+        memcpy(patch + 1, &rel, 4);
+        patch[5] = 0x90;  // mov al,1 -> nop nop: 0x24A4B0 returns SafeRespawnPlace's result
+        patch[6] = 0x90;
+        DWORD old;
+        ok = VirtualProtect(p, sizeof patch, PAGE_EXECUTE_READWRITE, &old) != 0;
+        if (ok) {
+            memcpy(p, patch, sizeof patch);
+            VirtualProtect(p, sizeof patch, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), p, sizeof patch);
+        }
+    }
+    g_patched = ok;
+    Log("safe cop respawn: %s (on in Single Race racer Hot Pursuit; ini [HotPursuit] SafeCopRespawn, SafeCopRespawnMaxWait)",
+        ok ? "respawn placement call patched (rva 24A84E)" : "NOT patched (game code differs from the analysed build)");
+    if (!ok) return;
+    // 2. the watchdog: vehicle positions and the cop updates
+    g_vehOk = CheckBytes(kRvaEntityLookup, kEntityLookup, sizeof kEntityLookup) && CheckBytes(kRvaVehPosAt, kVehPos, sizeof kVehPos) &&
+              CheckBytes(kRvaIsCopAt, kIsCop, sizeof kIsCop) && CheckBytes(kRvaVehOfCompAt, kVehOfComp, sizeof kVehOfComp) &&
+              CheckBytes(kRvaPlayerIdxAt, kPlayerIdx, sizeof kPlayerIdx) && CheckBytes(kRvaPendingAt, kPending, sizeof kPending);
+    uintptr_t slotA = g_base + kRvaCopVtableA + 0x10, slotB = g_base + kRvaCopVtableB + 0x10, a = 0, b = 0;
+    bool hk = g_vehOk && SafeRead(slotA, &a, 8) && a == g_base + kRvaCopUpdateA && SafeRead(slotB, &b, 8) &&
+              b == g_base + kRvaCopUpdateB && CheckBytes(kRvaCopUpdateA, kCopUpdateA, sizeof kCopUpdateA) &&
+              CheckBytes(kRvaCopUpdateB, kCopUpdateB, sizeof kCopUpdateB);
+    if (hk) {
+        g_origUpdate[0] = (Fn_CopUpdate)a;
+        g_origUpdate[1] = (Fn_CopUpdate)b;
+        hk = PatchPtr(slotA, (uintptr_t)&Hook_CopUpdateA) && PatchPtr(slotB, (uintptr_t)&Hook_CopUpdateB);
+    }
+    g_wdHooked = hk;
+    Log("stuck-cop watchdog: %s (with the safe respawn; ini [HotPursuit] StuckCopWatchdog)",
+        hk ? "cop updates hooked (vtable slots E170F0 -> 248810, E17190 -> 249B70)"
+           : "NOT hooked (game code differs from the analysed build)");
+}
