@@ -10,6 +10,10 @@ MW=/usr/x86_64-w64-mingw32
 FLAGS="-I$IMGUI -I$IMGUI/backends -DIMGUI_DISABLE_WIN32_DEFAULT_IME_FUNCTIONS -DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS -DIMGUI_DISABLE_FILE_FUNCTIONS -DIMGUI_IMPL_WIN32_DISABLE_GAMEPAD -DIMGUI_DISABLE_DEBUG_TOOLS --target=x86_64-w64-windows-gnu -nostdinc -isystem $(clang -print-resource-dir)/include -isystem $MW/include -std=c++17 -O2 -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-stack-protector -ffunction-sections -fdata-sections -fno-threadsafe-statics -D__USE_MINGW_ANSI_STDIO=0 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -DNDEBUG"
 OBJS=""
 for s in NFSHPR_SingleRace.cpp SR_Overlay.cpp CrtShim.cpp; do o=$B/${s%.cpp}.o; clang++ $FLAGS -Wall -c $s -o $o; OBJS="$OBJS $o"; done
+# v55: zlib 1.3.1 inflate (zlib/, Z_SOLO: no C library calls of its own) for the map collision (cops_safe.inc)
+CFLAGS="--target=x86_64-w64-windows-gnu -nostdinc -isystem $(clang -print-resource-dir)/include -isystem $MW/include -O2 -DZ_SOLO -ffunction-sections -fdata-sections -fno-stack-protector -fno-asynchronous-unwind-tables -D__USE_MINGW_ANSI_STDIO=0"
+for s in zlib/adler32.c zlib/crc32.c zlib/inffast.c zlib/inflate.c zlib/inftrees.c zlib/zutil.c; do
+  o=$B/z_$(basename ${s%.c}).o; clang $CFLAGS -c $s -o $o; OBJS="$OBJS $o"; done
 for s in $IMGUI/imgui.cpp $IMGUI/imgui_draw.cpp $IMGUI/imgui_tables.cpp $IMGUI/imgui_widgets.cpp $IMGUI/backends/imgui_impl_dx11.cpp $IMGUI/backends/imgui_impl_win32.cpp; do
   o=$B/imgui_$(basename ${s%.cpp}).o; [ -f $o ] || clang++ $FLAGS -c $s -o $o; OBJS="$OBJS $o"; done
 # exact import libraries for the symbols the objects need (as the original build.sh), with the export

@@ -22,6 +22,7 @@ This mod is the result of that 16-year-old frustration, and also proof that the 
 - You can pick the number of AI opponents: 1-7 in Race and cop Hot Pursuit. The racer Hot Pursuit events are limited to 7 bots total due to engine limitations, but you can freely choose between 1-6 racers and 1-6 cops as long as the total number does not exceed 7.
 - You can select any car from any class; the AI racers and cops will be randomized, based on the class of your vehicle.
 - You can customize your weapons. Two options are available: Custom, where you can choose whatever you want, and Classic Hot Pursuit inspired by NFS3, NFS High Stakes and NFS Hot Pursuit 2 where racers get no weapons, and cops get to use Helicopter, Roadblock, and Spike Strips.
+- Cops no longer get stuck in walls in racer Hot Pursuit. Before a wrecked cop respawns, its spot is checked against the map's collision; a blocked spot is moved up to 3 m sideways, or the respawn waits until a clear spot comes up (at most 20 s). A cop that ends up inside a wall or off the road edge anyway (for example after the game's off-screen AI moved it) is put back on a clear spot after 3 seconds. Both can be turned off in `NFSHPR_SingleRace.ini` under `[HotPursuit]`: `SafeCopRespawn`, `SafeCopRespawnMaxWait` (seconds) and `StuckCopWatchdog`.
 - The Single Race event picker, as well as the race loading screen correctly display current Single Race settings.
 - The Career mode remains untouched.
 
@@ -45,14 +46,16 @@ Download the latest [release](../../releases). Unpack everything to the game's r
 
 # Known issues and limitations
 - **Rain does not work in certain conditions.** This is an issue in the vanilla game as well - there are certain zones/times of day where rain does not appear even if selected in Single Race. I have not yet found a proper fix.
-- **Respawned cops sometimes appear in incorrect locations**, such as on top of guard rails. This is due to how the vanilla game calculates their spawn points.
+- **Respawned cops could appear in incorrect locations**, such as on top of guard rails or inside tunnel walls, because the vanilla game never checks their spawn points. This is now fixed (see above); if a spot still looks wrong, the helper's log (`NFSHPR_SingleRace.log`, lines starting with `cops:`) shows what was checked.
 - **Unknown compatibility with the [Event Randomizer mod](https://github.com/HungryManticore/NFSHPR-EventRandomizer).** They will likely conflict with one another, so it's best to avoid using both at the same time.
 - **Multiplayer has not been tested**. In theory, the mod should not touch the online mode.
 
-I will try to find the way to fix the cop spawning and the weather patterns, though I cannot make any promises at this stage.
+I will try to find a way to fix the weather patterns, though I cannot make any promises at this stage.
 
 # Special thanks
 ThirteenAG for the [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases)
+
+The helper includes the decompression part of [zlib](https://zlib.net) 1.3.1 by Jean-loup Gailly and Mark Adler (zlib license, `src/zlib/LICENSE`) to read the map's collision data.
 
 # AI disclosure
 This project was made with Claude; I tested it myself.
