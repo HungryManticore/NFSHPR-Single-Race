@@ -76,7 +76,7 @@ int g_row;      // index into the visible rows of the current tab (VisibleRows);
 enum Tab { kTabSetup, kTabWeapons, kTabCount };
 const char* const kTabNames[kTabCount] = {"Race setup", "Weapons"};
 int g_tab;
-enum { kRowTabs, kRowMode, kRowTime, kRowTimeProgression, kRowWeather, kRowTraffic, kRowDifficulty, kRowRacers, kRowCops, kRowWeaponLevel, kRowWeapons, kRowFirstCharge };
+enum { kRowTabs, kRowMode, kRowTime, kRowTimeProgression, kRowWeather, kRowTraffic, kRowDifficulty, kRowRacers, kRowCops, kRowParked, kRowWeaponLevel, kRowWeapons, kRowFirstCharge };
 int VisibleRows(int* ids) {
     int n = 0;
     ids[n++] = kRowTabs;
@@ -88,7 +88,7 @@ int VisibleRows(int* ids) {
         ids[n++] = kRowTraffic;
         ids[n++] = kRowDifficulty;
         ids[n++] = kRowRacers;
-        if (M.eventMode == kModeHotPursuit) ids[n++] = kRowCops;  // Race and Cop Hot Pursuit: racers only
+        if (M.eventMode == kModeHotPursuit) { ids[n++] = kRowCops; ids[n++] = kRowParked; }  // Race and Cop Hot Pursuit: racers only
     } else {
         ids[n++] = kRowWeaponLevel;
         ids[n++] = kRowWeapons;
@@ -255,10 +255,10 @@ void CloseMenu(bool save) {
     if (c.traffic == kTrafficEventDefault) SR_Log("conditions menu %s: traffic event default", save ? "saved" : "cancelled");
     else SR_Log("conditions menu %s: traffic level %d (%d %%)", save ? "saved" : "cancelled", c.traffic, TrafficLevelPercent(c.traffic));
     SR_Log("conditions menu %s: %s, %s, %s (time progression %s), %s, weapons %s level %d (racers %d %d %d %d, cops %d %d %d %d), AI: race %d racers, "
-           "hot pursuit %d racers + %d cops, cop hot pursuit %d racers", save ? "saved" : "cancelled",
+           "hot pursuit %d racers + %d cops (%d parked), cop hot pursuit %d racers", save ? "saved" : "cancelled",
            kEventModeNames[c.eventMode], kDifficultyNames[c.difficulty], kTimeNames[c.time], c.timeProgression ? "on" : "off", kWeatherNames[c.weather], kWeaponsModeNames[c.weaponsMode], c.weaponLevel, c.charges[0], c.charges[1],
            c.charges[2], c.charges[3], c.charges[4], c.charges[5], c.charges[6], c.charges[7], c.raceRacers, c.hpRacers, c.hpCops,
-           c.copRacers);
+           c.hpParked, c.copRacers);
 }
 
 // LB / RB, or left / right on the tab bar. The cursor stays on the tab bar, or goes to the tab's first setting.
@@ -281,11 +281,17 @@ void StepCount(int id, int dir) {
         if (n >= kRaceRacersMin && n <= kRaceRacersMax) M.raceRacers = n;
         return;
     }
+    if (id == kRowParked) {  // v56: parked cops, 0 .. the cop count
+        int n = M.hpParked + dir;
+        if (n >= 0 && n <= M.hpCops) M.hpParked = n;
+        return;
+    }
     int& v = id == kRowCops ? M.hpCops : M.hpRacers;
     int n = v + dir, mx = id == kRowCops ? kHpCopsMax : kHpRacersMax;
     if (n < kHpMin || n > mx) return;
     if (dir > 0 && M.hpRacers + M.hpCops + 1 > kMaxAI) return;
     v = n;
+    if (M.hpParked > M.hpCops) M.hpParked = M.hpCops;
 }
 
 void Step(int dir) {
@@ -300,7 +306,7 @@ void Step(int dir) {
         const int n = kTrafficLevelMax - kTrafficEventDefault + 1;
         M.traffic = (M.traffic - kTrafficEventDefault + dir + n) % n + kTrafficEventDefault;
     }
-    else if (id == kRowRacers || id == kRowCops) StepCount(id, dir);
+    else if (id == kRowRacers || id == kRowCops || id == kRowParked) StepCount(id, dir);
     else if (id == kRowWeaponLevel)
         M.weaponLevel = (M.weaponLevel - kWeaponLevelMin + dir + kWeaponLevelMax - kWeaponLevelMin + 1) %
                             (kWeaponLevelMax - kWeaponLevelMin + 1) + kWeaponLevelMin;
@@ -412,7 +418,7 @@ void PromptBar(const Prompt* ps, int n, ImU32 col) {
 void MeasureLayout() {
     const float em = g_fontPx;
     char up[64], v[64];
-    const char* labels[] = {"Mode", "Time of day", "Time progression", "Weather", "Traffic", "Difficulty", "Racers", "Cops", "Weapon level", "Weapons"};
+    const char* labels[] = {"Mode", "Time of day", "Time progression", "Weather", "Traffic", "Difficulty", "Racers", "Cops", "Parked cops", "Weapon level", "Weapons"};
     float lw = 0, vw = 0;
     for (const char* l : labels) { float t = TextW(g_fontIt, Upper(l, up, 64)); if (t > lw) lw = t; }
     for (int w = 0; w < kWeaponCount; ++w) {
@@ -523,6 +529,9 @@ void DrawMenu() {
             sprintf(c, "%d", M.hpCops);
             Row(kRowRacers, "Racers", r);
             Row(kRowCops, "Cops", c);
+            char pk[8];
+            sprintf(pk, "%d", M.hpParked);
+            Row(kRowParked, "Parked cops", M.hpParked ? pk : "None");
         } else {
             sprintf(r, "%d", M.eventMode == kModeCopPursuit ? M.copRacers : M.raceRacers);
             Row(kRowRacers, "Racers", r);
@@ -567,9 +576,6 @@ void DrawMenu() {
     }
     ImGui::End();
 }
-
-// v34: the top-right "Race Settings" hint (v26-v33) is removed: the picker's footer prompt bar shows it
-// natively (WALL v12, sr_info.lua).
 
 // ====================================================================== window procedure
 

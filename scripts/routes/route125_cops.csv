@@ -1,0 +1,5 @@
+# Cop Spawn Map: parked cop spawn points of Single Race route 125 (DUTY CALLS): id,x,y,z,dirX,dirY,dirZ (world coordinates, dir = horizontal unit vector)
+1,2880.94,157.41,-6321.53,0.9944,0.0000,0.1058
+2,3623.88,218.72,-5161.19,-0.1951,0.0000,0.9808
+3,3476.35,219.74,-3272.41,0.2960,0.0000,0.9552
+4,4342.76,138.95,-2621.21,0.7986,0.0000,0.6018

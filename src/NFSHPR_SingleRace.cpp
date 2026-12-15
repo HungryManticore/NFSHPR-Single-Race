@@ -8,8 +8,9 @@
 //     Race or Hot Pursuit is the mode chosen in the overlay ([Event] Mode). Other online modes are ignored. Links for any other event (career map, Autolog) pass through unchanged.
 //  2. Start positions. The race scripts place competitor i on intro slot i via GetCutsceneStartPosition(i) /
 //     GetCutsceneStartDirection(i); competitor 0 is the player, slot 0 the pole. For Single Race events the
-//     competitor index is remapped: Race - the player starts last of 8; Hot Pursuit - the 4 racers take the
-//     front 4 slots with the player last of them, the 4 cops the back 4.
+//     competitor index is remapped: Race - the player swaps intro actors with the car furthest back, so he starts
+//     last (PlacePlayerLast); Hot Pursuit (either side) - the bound intro actors are sorted front to back, the AI
+//     racers take the front ones, the player the next, the cops the rest (v52, BuildHpMapFromActors).
 //  3. Opponents and cops (taken over from NFSHPR Event Randomizer 1.0, Single Race events only): each AI racer
 //     and cop gets a random car of the player's class (GetOpponentVehicleId), a racer stays a racer and a cop
 //     a cop. StopTraffic, the first step of every event script, starts a new event.
@@ -20,13 +21,10 @@
 //     PaintTable.h, taken from the cars' VEH_<id>_MS.BIN). Cops keep their liveries.
 //     Settings: NFSHPR_SingleRace.ini [Opponents] (re-read at every event start).
 //  4. Conditions (time of day, weather) for Single Race events, chosen in an overlay on the event picker
-//     (SR_Overlay.cpp, F5 or Select) and saved in NFSHPR_SingleRace.ini [Conditions]. Applied through the
+//     (SR_Overlay.cpp; F5, or the picker's "RACE SETTINGS" prompt - see 9.) and saved in NFSHPR_SingleRace.ini [Conditions]. Applied through the
 //     arguments of SetTimeOfDay, as NFSHPR Event Randomizer 1.0 does. The picker is on screen while the
 //     offline menu's page is "wall" (OverrideDefaultPageForContext) and its location / event list layout
 //     (646187 / 646284) is the current layout set (SwitchLayoutSet).
-//  5. Main menu label: the Wall item's text (localised string 1263478, "WALL") is replaced in the loaded
-//     language table by the ini text ([MenuLabel] Text, default "SINGLE RACE"; see the label section below).
-//     v41: hooked in the game's LanguageManager load step instead of searched for in memory.
 //  5. Weapons (Hot Pursuit only; the offline Race script sets up no weapons). The event's weapon availability
 //     sets are replaced by the Single Race sets in update\GAMELOGIC\WEAPONS.BNDL: 2300101 for the player and
 //     2300100 for every AI. The charges chosen in the overlay (Classic or Custom) are written into them before
@@ -41,11 +39,11 @@
 //     v48: the AI set's racer weapons get the same treatment (kRacerWeaponTiming), for the AI racers in a Cop Hot
 //     Pursuit (and in a racer Hot Pursuit with Custom racer charges). Career cop HP racer sets (40 sets) refill
 //     (median spike 30, EMP 20, jammer 40, turbo 57.5 s) and wait 15-57.5 s. The player set is still left alone.
-//     v49 (test): AI racers never fired racer weapons from the shared AI set, in either HP mode (user, 2026-11-29),
+//     v49: AI racers never fired racer weapons from the shared AI set, in either HP mode (user, 2026-11-29),
 //     while the cops use it. Career cop events arm their racers with per-racer sets (OpponentData SpecificWeapons;
 //     Crimewave's AI set has no racer weapons). So the loader now gets 2300100 as the per-car set of every AI
 //     racer (competitors 1..g_eventRacers); cops keep the AI set. Every set the racers' handles resolve to gets
-//     the charges and timing too, and each SetupWeaponAvailabilityForCompetitor(i) call is logged.
+//     the charges and timing too.
 //     v50: racer roles as in the career cop events, where each racer carries 1-2 weapon types (Crimewave: 4x EMP,
 //     2x spikes + turbo, 1x spikes + jammer). Racer i (1..R) gets role (i-1) % 3 - spikes + turbo, EMP,
 //     spikes + jammer - as its per-car set 2300102-2300104 (WEAPONS.BNDL v3). A role set gets the Custom
@@ -88,8 +86,8 @@
 //     records are resident (GameChanger 411487, pointers already absolute, read-write memory); at launch the
 //     helper writes the launched record's racer count (+0xFC) and cop count (+0x74) and the lengths of its
 //     racer (+0x100) and cop (+0x78) lists. The lists hold the most (bundle v8: Race 7 racers; Hot Pursuit 6 racers
-//     and 6 cops in the order start, start, 35 %, 66 %, start, start), so the first N cops follow the spawn rules.
-//     Start slots and the Hot Pursuit toughness presets follow the counts.
+//     and 6 cops; since bundle v10 every cop starts behind the pack). Start positions and the Hot Pursuit toughness
+//     presets follow the counts.
 //
 // 11. Cop Hot Pursuit (v29). A third overlay mode launches the route's cop-side Hot Pursuit 2400000+n (bundle v9:
 //     mode script HPOfflineCop, 7 AI racers, no AI cops, the generic multiplayer race intro 712428 as
@@ -98,9 +96,8 @@
 //     IsCop=0 (Race, racer Hot Pursuit): the PlayIt parser (0x26FE80) sets the flag from it. The flag the player
 //     had before the first Single Race launch is put back on the main menu, so the career map keeps its side.
 //     Intro: the multiplayer Hot Pursuit intro 278552 (the race intro 712428 has no actor for a cop player: crash).
-//     Start: as in the racer Hot Pursuits, the cutscene start slots put the AI racers in front and the player
-//     behind them. AI count 1-7
-//     racers ([CopHotPursuit] Racers). Difficulty presets from career cop events (balancing incl.
+//     Start: as in the racer Hot Pursuits, the AI racers take the front intro actors and the player the one behind
+//     them (see 2.). AI count 1-7 racers ([CopHotPursuit] Racers). Difficulty presets from career cop events (balancing incl.
 //     HotPursuitCopBalancingData, LocalPlayerCopToughnessScale, racer toughness).
 //
 // 12. Intro streaming (v43). Every mode script's "Load" part runs Primitive.WaitForWorldStreaming, which polls the
@@ -118,7 +115,7 @@
 //     the native SetTrafficDensity(true, GetChallengeParam("TrafficDensity") / 100); the event record's field
 //     ce4961e7 is a percentage (career events 10-200, most 100). The challenge cleanup calls SetTrafficDensity(false).
 //     For Single Race events (not online) the helper answers GetChallengeParam("TrafficDensity") with
-//     [Traffic] Density (0-500 %); the key empty or missing = the event's own value. No overlay setting yet.
+//     [Traffic] Density (0-500 %, set by the overlay's Traffic row); the key empty or missing = the event's own value.
 //
 // 14. Difficulty values in the ini (v53, as the HP2010 port's helper 16.8): every value of the Easy / Medium / Hard
 //     presets - the balancing records' values, toughness, cop respawn, AI weapon timing - is in the ini,
@@ -139,6 +136,26 @@
 //        per-cop update, vtable slots 0xE170F0 / 0xE17190, is wrapped). [HotPursuit] StuckCopWatchdog=0 turns it off.
 //     Also v55: the weapon charges flag is cleared at every Single Race launch too (HP2010 16.10's fix; here the
 //     weapon set loader already cleared it, so a relaunch of the same event did write the charges).
+//
+// 16. Parked cops, race lines and cops behind (v56, the HP2010 port's helper 16.12-16.18; parked_cops.inc). Racer
+//     Hot Pursuit only.
+//     a) Race lines: scripts\routes\route<n>_est.csv (estimated from the game's route plan and the AI road network,
+//        made for HP2010 - same map, world coordinates and route numbers) and route<n>.csv (learned by the helper while
+//        racing: the player's and the AI racers' positions every 20 m of route distance).
+//     b) Parked cops ("Parked cops" in Race Settings, ini [HotPursuit] ParkedCops): up to 6 cops wait standing at the
+//        route's own spawn points, scripts\routes\route<n>_cops.csv (placed with the Cop Spawn Map tool), and join with
+//        the "new unit" intro when the player comes within reach - the game's own career trigger-cop path with faked
+//        triggers. Only as many as the route has spots from the start line; the rest start behind the racers.
+//     c) The U-turn fix: a wrecked cop comes back on the race line 150-350 m behind the player, facing the race
+//        (ini [HotPursuit] CopRespawnPosition=Behind, or Ahead = the game's spot), checked for other cars within 8 m.
+//     Routes that exist only in Remastered have no race line or points yet: no parked cops there, and wrecked cops come
+//     back at the game's spot.
+//
+// 17. Main menu label: the Wall item's text (localised string 1263478, "WALL") is replaced in the loaded
+//     language table by the ini text ([MenuLabel] Text, default "SINGLE RACE"; see the label section below).
+//     v41: hooked in the game's LanguageManager load step instead of searched for in memory.
+//
+// v57: leftovers removed - the pre-v52 start-slot tables and the diagnostic logging of v43-v56 investigations.
 //
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
@@ -216,7 +233,8 @@ const int kOpponentColourSlot = 37;
 // Trampoline slot map (16 bytes each, page of 256): 0-10 Lua bindings, 11 balancing setup, 12-15 intro setup,
 // 16-19 weapon set loader, 20-23 competitor info update, 24-35 loading screen (3 inline hooks), 36 ResolveStringBinding,
 // 37 GetOpponentColourId, 40-43 language load, 44-47 location getter (trampoline + jmp), 48-51 location getter stub,
-// 56-58 intro streaming, 38 IsRaceBalancingManagerReady (v53), 52 respawn placement call (v55). Free: 39, 53-55, 59+.
+// 56-58 intro streaming, 38 IsRaceBalancingManagerReady (v53), 52 respawn placement call (v55), 60-63 trigger natives
+// (v56). Free: 39, 53-55, 59, 64+.
 Binding g_streamWorld = {"HasFinishedStreamingWorld", 0x296630, 0, Hook_StreamWorld, nullptr};
 Binding g_streamCameraWorld = {"HasFinishedStreamingCameraWorld", 0x296740, 0, nullptr, nullptr};
 const int kStreamWorldSlot = 56;
@@ -262,11 +280,11 @@ const uintptr_t kRvaNullResource = 0x1287E30;  // the loader's "no resource" han
 const uint32_t kSingleRaceWeaponSet = 2300100;        // AI set
 const uint32_t kSingleRacePlayerWeaponSet = 2300101;  // player set (v30)
 const uint32_t kHashWeaponSet = 0x82D52FAF, kHashWeapon = 0x5D264E2B;
-// data offsets of the set's Weapon pointers, by enum Weapon (layout of the set as built from 744442)
 // data offsets of the set's weapon levels (u32; the game uses level - 1, 0 = the player's unlocked level /
 // level 1 for AI): CopWeaponLevel ea93e8f7 and RacerWeaponLevel 47273606. Read per competitor by 0x2F0D0A0
 // (player: [manager+0x88], AI: [manager+0x48+4i] cop / [+0x68+4i] racer) when it gets its weapons.
 const uint32_t kOffCopWeaponLevel = 0x10, kOffRacerWeaponLevel = 0x40;
+// data offsets of the set's Weapon pointers, by enum Weapon (layout of the set as built from 744442)
 const uint32_t kWeaponFieldOffset[8] = {0x38 /*RacerSpikeStrip*/, 0x30 /*RacerEMP*/, 0x20 /*Jammer*/, 0x28 /*Overdrive*/,
                                         0x08 /*CopSpikeStrip*/, 0x00 /*CopEMP*/, 0x48 /*RoadBlock*/, 0x18 /*Helicopter*/};
 typedef uint64_t (*Fn_WeaponSetLoader)(uintptr_t, uint32_t, uint32_t, uint32_t*, uint64_t);
@@ -339,12 +357,6 @@ Fn_pushnumber lua_pushnumber_;
 Fn_type lua_type_;
 enum { LUA_TNIL = 0, LUA_TBOOLEAN = 1, LUA_TNUMBER = 3, LUA_TSTRING = 4 };
 
-// Intro slots of the multiplayer intros, front to back (measured on a Race and a Hot Pursuit route:
-// both give 0,7,5,6,4,1,3,2 along the driving direction).
-const int kSlotsFrontToBack[8] = {0, 7, 5, 6, 4, 1, 3, 2};
-// competitor -> slot
-int g_raceSlot[8], g_hpSlot[8];
-
 enum Mode { kNone, kRace, kHotPursuit, kCopPursuit };
 volatile LONG g_mode = kNone;  // mode of the event most recently launched through SendCommandLink
 volatile LONG g_eventDifficulty = 1;  // Difficulty chosen in the overlay when that event was launched (kMedium)
@@ -353,6 +365,7 @@ volatile LONG g_eventDifficulty = 1;  // Difficulty chosen in the overlay when t
 volatile LONG g_eventRacers = 3, g_eventCops = 4;
 // v39: the Single Race event most recently launched (0 = another event); its opponents are picked at its start
 volatile LONG g_launchedEvent = 0;
+int g_parkedAtLaunch;  // v56: cops parked at the last launch (they wait along the route: no intro actor)
 
 uintptr_t g_base;
 wchar_t g_iniPath[MAX_PATH];
@@ -506,8 +519,11 @@ volatile LONG g_tagsBlankedLogged;
 
 bool SingleRaceEvent();
 
+namespace parked { void RouteTick(); }  // parked_cops.inc (v56): route learning on the game thread
+
 uint64_t Hook_VmUpdate(uintptr_t vm, uintptr_t gm, uintptr_t idx) {
     bool single = SingleRaceEvent();
+    if (single) parked::RouteTick();
     int slot = -1;
     for (int k = 0; k < 16; ++k)
         if (g_blankedVm[k] == vm) { slot = k; break; }
@@ -719,7 +735,6 @@ void SetListsFiltered(bool filter) {
 }
 
 void StartEventRootSearch();
-void BuildHpSlots(int racers, int cops);
 void RestorePlayerSide();
 
 // OverrideDefaultPageForContext(context, page)
@@ -888,8 +903,10 @@ void FitCopMedals(uint32_t eventId, uintptr_t d, int racers) {
     Log("medals: event %u: busts needed %s (gold / silver / bronze, %d racers)", eventId, text, racers);
 }
 
+void ParkedCopsAtLaunch(uint32_t eventId, uintptr_t copListField, int cops, int racers, int parked);  // parked_cops.inc (v56)
+
 // Writes the AI count chosen in the overlay into the launched Single Race event; sets g_eventRacers / g_eventCops
-// and the Hot Pursuit start slots to what the event will have.
+// to what the event will have.
 void ApplyAICount(uint32_t eventId, Mode mode, const Conditions& c) {
     bool hp = mode == kHotPursuit;   // AI cops only in the racer-side Hot Pursuit (the cop side has the player)
     int wantR = hp ? c.hpRacers : mode == kCopPursuit ? c.copRacers : c.raceRacers, wantC = hp ? c.hpCops : 0;
@@ -928,9 +945,10 @@ void ApplyAICount(uint32_t eventId, Mode mode, const Conditions& c) {
         }
     }
     if (p && mode == kCopPursuit) FitCopMedals(eventId, p + 0x30, haveR);
+    if (p && hp) ParkedCopsAtLaunch(eventId, p + 0x30 + kOffCopList, haveC, haveR, c.hpParked < haveC ? c.hpParked : haveC);  // v56
+    else if (!hp) g_parkedAtLaunch = 0;
     InterlockedExchange(&g_eventRacers, haveR);
     InterlockedExchange(&g_eventCops, haveC);
-    if (hp || mode == kCopPursuit) BuildHpSlots(haveR, haveC);   // the cop side: AI racers in front, the player behind
 }
 
 // ---- the player's side (see 11.)
@@ -943,32 +961,16 @@ const uintptr_t kIsCopParseAt = 0x26FEBE;
 const uint8_t kIsCopParse[] = {0x4C, 0x8B, 0x05, 0x8B, 0x67, 0x00, 0x01, 0x85, 0xC0, 0x0F, 0x95, 0xC2, 0x49, 0x63,
                                0x80, 0x04, 0x6C, 0x00, 0x00, 0x49, 0x81, 0xC0, 0x80, 0x11, 0x00, 0x00, 0x48, 0x69,
                                0xC8, 0x50, 0x0B, 0x00, 0x00};
-const uint8_t kSetIsCopBody[] = {0x3A, 0x91, 0x92, 0x09, 0x00, 0x00, 0x74, 0x06, 0x88, 0x91, 0x92, 0x09, 0x00, 0x00, 0xC3};
-const uintptr_t kRvaSetIsCop = 0x241970, kRvaSetIsCopBody = 0x290E1A0;
 volatile LONG g_sideCodeOk = -1;   // the code above checked: 1 ok, 0 differs
 volatile LONG g_savedSide = -1;    // the player's flag before the first Single Race launch (-1 = none saved)
 
 bool SideCodeOk() {
     if (g_sideCodeOk < 0) {
-        // Only the parser site is required: it holds the global and the offsets the helper uses. The setter
-        // (thunk 0x241970 -> 0x290E1A0) is in the protected code and is only logged.
+        // The parser site holds the global and the offsets the helper uses (the setter, thunk 0x241970 ->
+        // 0x290E1A0, is in the protected code and isn't needed).
         bool ok = CheckBytes(kIsCopParseAt, kIsCopParse, sizeof(kIsCopParse));
-        uint8_t j[5] = {}, body[sizeof(kSetIsCopBody)] = {}, parse[sizeof(kIsCopParse)] = {};
-        int32_t rel = 0;
-        SafeRead(g_base + kRvaSetIsCop, j, 5);
-        memcpy(&rel, j + 1, 4);
-        SafeRead(g_base + kRvaSetIsCopBody, body, sizeof(body));
-        SafeRead(g_base + kIsCopParseAt, parse, sizeof(parse));
-        char hb[3 * sizeof(kIsCopParse) + 1] = {}, hs[3 * sizeof(kSetIsCopBody) + 1] = {};
-        for (size_t i = 0; i < sizeof(parse); ++i) _snprintf(hb + 3 * i, 4, "%02X ", parse[i]);
-        for (size_t i = 0; i < sizeof(body); ++i) _snprintf(hs + 3 * i, 4, "%02X ", body[i]);
-        bool setterOk = j[0] == 0xE9 && kRvaSetIsCop + 5 + (intptr_t)rel == kRvaSetIsCopBody &&
-                        memcmp(body, kSetIsCopBody, sizeof(body)) == 0;
         InterlockedExchange(&g_sideCodeOk, ok ? 1 : 0);
-        Log("player side: parser site %s, setter %s (thunk %02X -> rva %llX)", ok ? "as expected" : "DIFFERS",
-            setterOk ? "as expected" : "differs", j[0], (unsigned long long)(kRvaSetIsCop + 5 + (intptr_t)rel));
-        if (!ok) Log("player side: parser bytes %s- the side is not saved / restored", hb);
-        if (!setterOk) Log("player side: setter bytes %s", hs);
+        Log("player side: parser site %s", ok ? "as expected" : "DIFFERS - the side is not saved / restored");
     }
     return g_sideCodeOk == 1;
 }
@@ -1086,15 +1088,12 @@ void PlacePlayerLast(uintptr_t mgr) {
         if (!SafeRead(actor[c] + 0x40, pos[c], sizeof(pos[c])) || !SafeRead(actor[c] + kActorCompetitor, &bound[c], 4))
             actor[c] = 0;
     }
-    Log("intro setup: player = competitor %d at (%.1f, %.1f, %.1f)", local, pos[local][0], pos[local][1], pos[local][2]);
     int back = -1;
     float best = -1;
     for (int c = 0; c < 8; ++c) {
         if (c == local || !actor[c] || bound[c] != c) continue;
         float dx = pos[c][0] - pos[local][0], dy = pos[c][1] - pos[local][1], dz = pos[c][2] - pos[local][2];
         float d = dx * dx + dy * dy + dz * dz;
-        Log("intro setup: competitor %d at (%.1f, %.1f, %.1f), %.1f m from the player", c, pos[c][0], pos[c][1], pos[c][2],
-            __builtin_sqrtf(d));
         if (d > best) { best = d; back = c; }
     }
     if (back < 0 || bound[local] != local) {
@@ -1140,7 +1139,7 @@ uint64_t Hook_IntroSetup(uintptr_t mgr, uintptr_t a2, uintptr_t a3, uintptr_t a4
 
 // v52: Hot Pursuit start positions from the actors that exist. GetCutsceneStartPosition(i) reads the start
 // actor of COMPETITOR i (mgr+0x1C20[i]); with fewer than 8 competitors the entries past the last one are null and
-// the game returns a default transform near the world origin. Up to v43 the fixed table g_hpSlot (built for 8
+// the game returns a default transform near the world origin. Up to v43 the fixed slot table (built for 8
 // cars) sent e.g. the player of a 1 racer + 1 cop event to entry 7: the car was spawned near the origin, the
 // world streamed there, and the intro then showed the start area unstreamed (no ground, cars dropped and damaged)
 // on every route far from the origin (Vanishing Point, Hard Target; Do Look After It, 1.7 km away, was fine).
@@ -1175,14 +1174,23 @@ void BuildHpMapFromActors() {
     int n = 1 + racers + cops;
     if (n < 1 || n > 8) { Log("start positions: %d competitors - each car keeps its own", n); return; }
     float pos[8][3], dir[3] = {0, 0, 0};
+    bool absent[8] = {};
+    int absentCops = 0;
     for (int c = 0; c < n; ++c) {
         int bound = -1;
         if (!actor[c] || !SafeRead(actor[c] + 0x40, pos[c], sizeof(pos[c])) ||
             !SafeRead(actor[c] + kActorCompetitor, &bound, 4) || bound != c) {
+            // v56: a parked cop isn't in the intro
+            if (g_mode == kHotPursuit && c > racers && absentCops < g_parkedAtLaunch) {
+                absent[c] = true;
+                ++absentCops;
+                continue;
+            }
             Log("start positions: competitor %d has no actor of its own (%d competitors) - each car keeps its own", c, n);
             return;
         }
     }
+    if (absent[0]) return;
     if (!SafeRead(actor[0] + 0x30, dir, sizeof(dir))) return;
     float len = __builtin_sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     if (!(len > 0.5f && len < 1.5f)) {
@@ -1190,13 +1198,14 @@ void BuildHpMapFromActors() {
         return;
     }
     // front to back = descending projection on the direction
-    int order[8];
+    int order[8], m = 0;
     float key[8];
     for (int c = 0; c < n; ++c) {
-        order[c] = c;
+        if (absent[c]) continue;
+        order[m++] = c;
         key[c] = (pos[c][0] * dir[0] + pos[c][1] * dir[1] + pos[c][2] * dir[2]) / len;
     }
-    for (int i = 1; i < n; ++i)
+    for (int i = 1; i < m; ++i)
         for (int j = i; j > 0 && key[order[j]] > key[order[j - 1]]; --j) {
             int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
         }
@@ -1204,18 +1213,19 @@ void BuildHpMapFromActors() {
     int k = 0;
     for (int c = 1; c <= racers; ++c) g_hpMap[c] = order[k++];
     g_hpMap[0] = order[k++];
-    for (int c = racers + 1; c < n; ++c) g_hpMap[c] = order[k++];
+    for (int c = racers + 1; c < n; ++c)
+        if (!absent[c]) g_hpMap[c] = order[k++];
     g_hpMapOk = true;
     char buf[160];
     int w = 0;
-    for (int i = 0; i < n && w < (int)sizeof(buf) - 24; ++i)
+    for (int i = 0; i < m && w < (int)sizeof(buf) - 24; ++i)
         w += _snprintf(buf + w, sizeof(buf) - w, "%s%d (%.1f)", i ? ", " : "", order[i], key[order[i]] - key[order[0]]);
-    Log("start positions: %d competitors, actors front to back: %s", n, buf);
+    Log("start positions: %d competitors, actors front to back: %s%s", n, buf, absentCops ? " (parked cops have none)" : "");
 }
 
 // Argument 1 = competitor index (Lua number). Hot Pursuit (either side, intro 278552): replaced by the competitor
-// whose actor this car takes (see above).
-void RemapCompetitor(lua_State* L, const char* what) {
+// whose actor this car takes (see above; the mapping is logged once per event by BuildHpMapFromActors).
+void RemapCompetitor(lua_State* L) {
     if (g_mode != kHotPursuit && g_mode != kCopPursuit) return;
     int c = CompetitorArg(L);
     if (c < 0 || c > 7) return;
@@ -1224,16 +1234,15 @@ void RemapCompetitor(lua_State* L, const char* what) {
     int slot = g_hpMap[c];
     double nv = (double)slot;
     memcpy(Base(L), &nv, 8);
-    if (what) Log("%s: competitor %d -> actor of competitor %d", what, c, slot);
 }
 
 int Hook_CutscenePos(lua_State* L) {
-    RemapCompetitor(L, "start position");
+    RemapCompetitor(L);
     return g_bindings[kCutscenePos].original(L);
 }
 
 int Hook_CutsceneDir(lua_State* L) {
-    RemapCompetitor(L, nullptr);
+    RemapCompetitor(L);
     return g_bindings[kCutsceneDir].original(L);
 }
 
@@ -1273,7 +1282,7 @@ const char kDefaultIni[] =
     "Exclude=\r\n"
     "\r\n"
     "[Event]\r\n"
-    "; Single Race events. Set in the overlay on the event picker (F5 or Select on the controller).\r\n"
+    "; Single Race events. Set in the overlay on the event picker (F5, or the RACE SETTINGS prompt on the picker).\r\n"
     "; Mode: Race, HotPursuit (racer side), CopHotPursuit (cop side)\r\n"
     "Mode=Race\r\n"
     "; Difficulty: Easy, Medium, Hard (AI balancing and car toughness from early / mid / late career events; every\r\n"
@@ -1286,9 +1295,13 @@ const char kDefaultIni[] =
     "\r\n"
     "[HotPursuit]\r\n"
     "; Single Race Hot Pursuits: AI racers 1-6 and cops 1-6, 7 in all at most. Set in the overlay.\r\n"
-    "; Cops: all start behind the pack.\r\n"
+    "; Cops: start behind the pack, except ParkedCops of them (0 to Cops, at most 6; \"Parked cops\" in the overlay),\r\n"
+    "; which wait at the route's spawn points (scripts\\routes\\route<n>_cops.csv, placed with the Cop Spawn Map tool).\r\n"
+    "; CopRespawnPosition: Behind = a wrecked cop comes back 150-350 m behind you on the race line; Ahead = the game's spot.\r\n"
     "Racers=3\r\n"
     "Cops=4\r\n"
+    "ParkedCops=0\r\n"
+    "CopRespawnPosition=Behind\r\n"
     "\r\n"
     "[Traffic]\r\n"
     "; Single Race events: traffic density in percent (0 = no traffic, 100 = normal, at most 500). Set in the overlay\r\n"
@@ -1301,7 +1314,7 @@ const char kDefaultIni[] =
     "Racers=7\r\n"
     "\r\n"
     "[Conditions]\r\n"
-    "; Single Race events. Set in the overlay on the event picker (F5 or Select on the controller).\r\n"
+    "; Single Race events. Set in the overlay on the event picker (F5, or the RACE SETTINGS prompt on the picker).\r\n"
     "; TimeOfDay: Dawn, Morning, Noon, Afternoon, Sunset, Night\r\n"
     "TimeOfDay=Noon\r\n"
     "; Weather: Dry, Wet, Rain, Storm\r\n"
@@ -1349,7 +1362,7 @@ const char kDefaultIni[] =
 CRITICAL_SECTION g_condLock;
 Conditions g_cond = {kModeRace, kNoon, kDry, kWeaponsClassic, {2, 2, 1, 1, 2, 2, 2, 1}, VK_F5, 0, kMedium,
                      kDefaultRaceRacers, kDefaultHpRacers, kDefaultHpCops, kDefaultCopRacers, 1, kDefaultWeaponLevel,
-                     kTrafficEventDefault};
+                     kTrafficEventDefault, 0};
 const int kDefaultCharges[kWeaponCount] = {2, 2, 1, 1, 2, 2, 2, 1};
 
 int NameIndex(const wchar_t* text, const char* const* names, int count, int def) {
@@ -1362,7 +1375,7 @@ int NameIndex(const wchar_t* text, const char* const* names, int count, int def)
 
 int IniInt(const wchar_t* sec, const wchar_t* key, int def);
 
-// ini [Traffic] Density (v45): percent 0-999, or -1 = the event's own (key empty). An older ini gets the key, empty.
+// ini [Traffic] Density (v45): percent 0-500 (kTrafficDensityMax), or -1 = the event's own (key empty). An older ini gets the key, empty.
 LONG ReadTrafficDensity(bool log) {
     wchar_t t[64];
     if (GetPrivateProfileStringW(L"Traffic", L"Density", L"\x01", t, 64, g_iniPath) == 1 && t[0] == 1) {
@@ -1466,6 +1479,10 @@ void LoadConditions() {
     c.hpRacers = clamp(IniInt(L"HotPursuit", L"Racers", kDefaultHpRacers), kHpMin, kHpRacersMax);
     c.hpCops = clamp(IniInt(L"HotPursuit", L"Cops", kDefaultHpCops), kHpMin, kHpCopsMax);
     if (c.hpRacers + c.hpCops > kMaxAI) c.hpCops = kMaxAI - c.hpRacers;   // 7 AI at most: fewer cops
+    // v56: parked cops (an older ini: add the key)
+    if (!GetPrivateProfileStringW(L"HotPursuit", L"ParkedCops", L"", t, 64, g_iniPath))
+        WritePrivateProfileStringW(L"HotPursuit", L"ParkedCops", L"0", g_iniPath);
+    c.hpParked = clamp(IniInt(L"HotPursuit", L"ParkedCops", 0), 0, c.hpCops);
     // Cop Hot Pursuit (v29; an older ini: add the section)
     if (!GetPrivateProfileStringW(L"CopHotPursuit", L"Racers", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"CopHotPursuit", L"Racers", L"7", g_iniPath);
@@ -1510,7 +1527,6 @@ void LoadSettings() {
         }
     }
     S = s;
-    // v53: the cop respawn delay is per difficulty ([Difficulty.HotPursuit.*] CopRespawnTime, balancing.inc)
     // v45: traffic density
     InterlockedExchange(&g_trafficDensity, ReadTrafficDensity(true));
     // v43: intro streaming wait (an older ini: add the section with the default)
@@ -1821,10 +1837,6 @@ size_t PrologueInsnLen(const uint8_t* p) {
 bool HookNative(Binding& b, int tslot, int sslot) {
     uint8_t code[32];
     if (!SafeRead(g_base + b.fnRva, code, sizeof(code))) return false;
-    char hex[3 * 16 + 1];
-    for (int k = 0; k < 16; ++k) _snprintf(hex + 3 * k, 4, "%02X ", code[k]);
-    hex[3 * 16 - 1] = 0;
-    Log("intro streaming: %s at rva %X starts %s", b.name, (unsigned)b.fnRva, hex);
     if (code[0] == 0xE9) return Install(b, tslot);
     size_t stolen = 0;
     while (stolen < 5) {
@@ -1865,6 +1877,8 @@ bool InstallStreamWaitHook() {
 }
 
 void SafeRespawnEventStart(bool hpSingleRace);  // cops_safe.inc (v55)
+void ParkedCopsEventStart();                      // parked_cops.inc (v56)
+void DeployPollPatch(lua_State* L, bool fast);    // parked_cops.inc (v56)
 
 int Hook_StopTraffic(lua_State* L) {
     ++E.number;
@@ -1882,6 +1896,8 @@ int Hook_StopTraffic(lua_State* L) {
     }
     ArmStreamWait(E.singleRace && !InOnlineEvent());
     SafeRespawnEventStart(g_mode == kHotPursuit && !InOnlineEvent());  // v55: racer Hot Pursuit only
+    ParkedCopsEventStart();                                               // v56
+    DeployPollPatch(L, g_mode == kHotPursuit && !InOnlineEvent() && g_parkedAtLaunch > 0);
     return g_bindings[kStopTraffic].original(L);
 }
 
@@ -1971,7 +1987,7 @@ int Hook_GetOpponentColourId(lua_State* L) {
 }
 
 // ====================================================================== time of day and weather
-// From NFSHPR Event Randomizer 1.0 (Hook_SetTimeOfDay, SetFlagArg, DescribeArg), with the overlay's fixed
+// From NFSHPR Event Randomizer 1.0 (Hook_SetTimeOfDay, SetFlagArg), with the overlay's fixed
 // choices instead of its modes. Single Race events only.
 
 uint8_t* ArgSlot(lua_State* L, int i) { return Base(L) + (size_t)(i - 1) * 16; }
@@ -2001,30 +2017,6 @@ void SetFlagArg(lua_State* L, int i, bool v) {
     }
 }
 
-void DescribeArg(lua_State* L, int i, char* out, size_t cap) {
-    if (lua_gettop_(L) < i) { _snprintf(out, cap, "-"); return; }
-    uint8_t* t = ArgSlot(L, i);
-    switch (SlotType(t)) {
-        case LUA_TNIL: _snprintf(out, cap, "nil"); break;
-        case LUA_TBOOLEAN: _snprintf(out, cap, "%s", *(int*)t ? "true" : "false"); break;
-        case LUA_TNUMBER: _snprintf(out, cap, "%.2f", *(double*)t); break;
-        case LUA_TSTRING: {
-            const char* str = lua_tolstring_(L, i, nullptr);
-            _snprintf(out, cap, "\"%.20s\"", str ? str : "");
-            break;
-        }
-        default: _snprintf(out, cap, "type%d", SlotType(t)); break;
-    }
-    out[cap - 1] = 0;
-}
-
-void LogTimeArgs(lua_State* L, const char* label) {
-    char a[9][40];
-    for (int i = 0; i < 9; ++i) DescribeArg(L, i + 1, a[i], sizeof(a[i]));
-    Log("%s start=%s end=%s cycle=%s wet=%s rain=%s thunder=%s altWeather=%s sunOverride=%s sunDir=%s", label, a[0],
-        a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
-}
-
 double WrapHour(double h) {
     while (h >= 24.0) h -= 24.0;
     while (h < 0.0) h += 24.0;
@@ -2035,7 +2027,6 @@ double WrapHour(double h) {
 int Hook_SetTimeOfDay(lua_State* L) {
     if (!E.singleRace || InOnlineEvent()) return g_bindings[kSetTimeOfDay].original(L);
     Conditions c = SR_GetConditions();
-    LogTimeArgs(L, "event time/weather:");
     int top = lua_gettop_(L);
     if (top >= 2 && SlotType(ArgSlot(L, 1)) == LUA_TNUMBER) {
         double start = *(double*)ArgSlot(L, 1);
@@ -2054,7 +2045,6 @@ int Hook_SetTimeOfDay(lua_State* L) {
         SetFlagArg(L, 5, c.weather == kRain || c.weather == kStorm);
         SetFlagArg(L, 6, c.weather == kStorm);
     }
-    LogTimeArgs(L, "new time/weather:  ");
     Log("conditions: %s, %s, time progression %s", kTimeNames[c.time], kWeatherLabels[c.weather],
         c.timeProgression ? "on" : "off");
     return g_bindings[kSetTimeOfDay].original(L);
@@ -2087,8 +2077,7 @@ struct DifficultyPreset {
     uint32_t raceBalancing, profile, shortcuts, cops;  // BALANCINGDATA ids
     float playerToughnessScale;
     float copRespawnSeconds;   // Hot Pursuit (with UseDelayCopRespawn = true): seconds until a wrecked cop comes
-                               // back (silently, parked on the route line ahead). v31 used 120 s for all three; v33
-                               // is back to 60 / 60 / 90, and ini [HotPursuit] CopRespawnTime overrides all three
+                               // back; default 60 / 60 / 90, ini [Difficulty.HotPursuit.<D>] CopRespawnTime (v53)
     float racerToughness;      // Hot Pursuit AI racers
     float copToughness[6];     // Hot Pursuit cops 1-6 (bundle v10: all start with the pack; before v10 the
                                // 3rd / 4th joined at 35 % / 66 %)
@@ -2396,10 +2385,6 @@ bool WriteCharges(uintptr_t set, const int* charges, int level) {
 
 // SetupWeaponAvailabilityForCompetitor(i): before the first one of a Single Race Hot Pursuit, write the charges.
 int Hook_WeaponsForCompetitor(lua_State* L) {
-    if (SingleRaceHotPursuit()) {  // v49: log every competitor that gets its weapons
-        int i = (lua_gettop_(L) >= 1 && lua_type_(L, 1) == LUA_TNUMBER) ? (int)lua_tonumber_(L, 1) : -1;
-        Log("weapons: SetupWeaponAvailabilityForCompetitor(%d)", i);
-    }
     if (SingleRaceHotPursuit() && !InterlockedExchange(&g_weaponsWritten, 1)) {
         Conditions c = SR_GetConditions();
         const int* charges = c.weaponsMode == kWeaponsCustom ? c.charges : kClassicCharges;
@@ -2460,27 +2445,6 @@ int Hook_WeaponsForCompetitor(lua_State* L) {
     return g_bindings[kWeaponsForCompetitor].original(L);
 }
 
-// Hot Pursuit: the player and the AI racers take the front slots (AI first, the player last of them), the cops
-// the slots behind them. racers / cops = AI counts.
-void BuildHpSlots(int racers, int cops) {
-    if (racers < 0) racers = 0;
-    if (racers > 7) racers = 7;
-    for (int c = 0; c < 8; ++c) g_hpSlot[c] = kSlotsFrontToBack[c];  // the cops (and anything else): in order
-    for (int c = 1; c <= racers; ++c) g_hpSlot[c] = kSlotsFrontToBack[c - 1];
-    g_hpSlot[0] = kSlotsFrontToBack[racers];
-    (void)cops;   // cops c = racers+1 .. racers+cops keep slot kSlotsFrontToBack[c]
-}
-
-void BuildSlotTables() {
-    // Race: AI 1..7 take the front 7 slots in order, the player (0) the last slot.
-    for (int c = 1; c < 8; ++c) g_raceSlot[c] = kSlotsFrontToBack[c - 1];
-    g_raceSlot[0] = kSlotsFrontToBack[7];
-    // Hot Pursuit: racers 0..3 take the front 4 slots (AI 1..3 first, player last of them), cops 4..7 the back 4.
-    for (int c = 1; c < 4; ++c) g_hpSlot[c] = kSlotsFrontToBack[c - 1];
-    g_hpSlot[0] = kSlotsFrontToBack[3];
-    for (int c = 4; c < 8; ++c) g_hpSlot[c] = kSlotsFrontToBack[c];
-}
-
 uint8_t* g_tramp;
 
 bool AllocTrampolines() {
@@ -2521,6 +2485,8 @@ bool Install(Binding& b, int slot) {
 
 // v55: safe cop respawn + stuck-cop watchdog (section 15)
 #include "cops_safe.inc"
+// v56: parked cops, race lines and cops behind (section 16)
+#include "parked_cops.inc"
 
 // Inline hook of the race intro setup: the first 15 bytes (no rip-relative operands) move to a trampoline.
 bool InstallIntroSetupHook() {
@@ -2948,8 +2914,6 @@ bool InstallVmUpdateHook() {
 // The VM's challenge is the GameDB handle at VM+0x50 (resource) / +0x58 (offset): instance P =
 // [res+0x28] + offset, type hash at P+0x18, event id at P+0x1C. For Single Race events the helper answers
 // the two getters from the ini conditions and writes the class of the player's selected car into TierName.
-// History: v15 crashed at start-up because of a trampoline bug (fixed in InstallInline); v16 avoided code
-// patches by rewriting the event records (whole hours only); v17 is v15 with the fix - no data is rewritten.
 const uintptr_t kRvaCvmUpdate = 0x238310, kRvaCvmUpdateCaller = 0x369345;
 const uint8_t kCvmUpdatePrologue[16] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00,
                                         0x00, 0x48, 0x8B, 0x81, 0x90, 0x07, 0x00, 0x00};
@@ -3317,7 +3281,6 @@ DWORD WINAPI Worker(LPVOID) {
         g_origGetSelectedVehicleId = (lua_CFunction)(sel + 5 + rel);
     }
     LoadSettings();
-    BuildSlotTables();
     if (!AllocTrampolines()) {
         Log("could not allocate trampoline memory - plugin disabled");
         return 0;
@@ -3342,6 +3305,7 @@ DWORD WINAPI Worker(LPVOID) {
     if (!InstallLocationHook()) Log("event lists not hooked - the picker shows every mode");
     if (!InstallStreamWaitHook()) Log("intro streaming not hooked - intros may show unstreamed ground with few cars");
     InstallSafeRespawn();  // v55
+    InstallParkedCops();   // v56
     g_challengeDbOk = CheckBytes(kChallengeDbStateAt, kChallengeDbState, sizeof(kChallengeDbState)) &&
                       CheckBytes(kChallengeDbRootAt, kChallengeDbRoot, sizeof(kChallengeDbRoot));
     if (!g_challengeDbOk) Log("event records: challenge database: game code differs from the analysed build - AI count, medals and per-event settings are off");
@@ -3387,6 +3351,7 @@ void SR_SetConditions(const Conditions& c) {
     g_cond.raceRacers = c.raceRacers;
     g_cond.hpRacers = c.hpRacers;
     g_cond.hpCops = c.hpCops;
+    g_cond.hpParked = c.hpParked < 0 ? 0 : c.hpParked > c.hpCops ? c.hpCops : c.hpParked;
     g_cond.copRacers = c.copRacers;
     g_cond.timeProgression = c.timeProgression;
     g_cond.weaponLevel = c.weaponLevel;
@@ -3426,6 +3391,8 @@ void SR_SetConditions(const Conditions& c) {
     WritePrivateProfileStringW(L"HotPursuit", L"Racers", v, g_iniPath);
     _snwprintf(v, 8, L"%d", c.hpCops);
     WritePrivateProfileStringW(L"HotPursuit", L"Cops", v, g_iniPath);
+    _snwprintf(v, 8, L"%d", c.hpParked < 0 ? 0 : c.hpParked > c.hpCops ? c.hpCops : c.hpParked);
+    WritePrivateProfileStringW(L"HotPursuit", L"ParkedCops", v, g_iniPath);
     _snwprintf(v, 8, L"%d", c.copRacers);
     WritePrivateProfileStringW(L"CopHotPursuit", L"Racers", v, g_iniPath);
 }
@@ -3478,7 +3445,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 55 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 57 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;

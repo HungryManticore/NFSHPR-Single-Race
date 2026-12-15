@@ -311,8 +311,6 @@ const char kDifficultyHelp[] =
     ";  Weapons: AI weapon timing, recharge/use delay in seconds - CopTiming: spike strip, EMP, roadblock,\r\n"
     ";  helicopter; RacerTiming: spike strip, EMP, jammer, turbo.\r\n";
 
-bool g_iniMigrated;
-
 // v53: [HotPursuit] CopRespawnTime (v33) is now per difficulty: its value (if any) becomes the three difficulties'
 // CopRespawnTime, then the key and its two comment lines go.
 int MigrateCopRespawnTime() {
@@ -712,13 +710,6 @@ int Hook_BalancingReady(lua_State* L) {
             if (r.ids[k]) want |= 1u << k;
         unsigned left = ApplyBalancing(r, want, false, "IsRaceBalancingManagerReady");
         if (left) {
-            uint64_t q[0x30];   // the manager, for finding the records' place in it later
-            if (SafeRead(r.mgr + 0xC0, q, sizeof(q))) {
-                for (int i = 0; i < 0x30; i += 6)
-                    Log("balancing: manager +%03X: %016llX %016llX %016llX %016llX %016llX %016llX", 0xC0 + 8 * i,
-                        (unsigned long long)q[i], (unsigned long long)q[i + 1], (unsigned long long)q[i + 2],
-                        (unsigned long long)q[i + 3], (unsigned long long)q[i + 4], (unsigned long long)q[i + 5]);
-            }
             Log("balancing: not all records in the manager - memory scan in a worker thread");
             StartBalWorker(r, left, 0);
         }
