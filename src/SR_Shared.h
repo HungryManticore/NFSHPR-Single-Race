@@ -34,6 +34,7 @@ struct Conditions {
     int timeProgression;  // v36, ini [Conditions] TimeProgression=On|Off: 1 = the clock runs as in the event, 0 = it stays at the start time
     int weaponLevel;      // v37, ini [Weapons] Level: kWeaponLevelMin..kWeaponLevelMax, for every weapon of every competitor
     int traffic;          // v46, ini [Traffic] Density: kTrafficEventDefault (key empty) or a level kTrafficLevelMin..kTrafficLevelMax
+    int hpParked;         // v56, ini [HotPursuit] ParkedCops: cops that wait parked along the route, 0..hpCops
 };
 // Traffic density (v46; v47: levels 0-5): level n = n * 100 %. Above 500 % the game drops and re-adds traffic cars
 // in view (seen at 999 %); 1000 % crashed it at launch.
