@@ -166,6 +166,11 @@
 //      driving at him (ONCOMING, with the last placement the helper knows of), and once per event the player's
 //      transform rows vs his direction of travel (to learn which row is forward).
 //
+// v59: rain everywhere (rain.inc, merged from the test plugin NFSHPR_RainEverywhere.asi): with Weather Rain or
+//      Storm + Rain the rain falls on the whole map, not only in the game's own rain areas, and not under roofs.
+//      Weather Storm is now thunder without rain (isRain off); the new Storm + Rain (ini Storm+Rain) is the old Storm.
+//      ini [Conditions] RainEverywhere=1 (0 = off).
+//
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
 
@@ -1326,8 +1331,11 @@ const char kDefaultIni[] =
     "; Single Race events. Set in the overlay on the event picker (F5, or the RACE SETTINGS prompt on the picker).\r\n"
     "; TimeOfDay: Dawn, Morning, Noon, Afternoon, Sunset, Night\r\n"
     "TimeOfDay=Noon\r\n"
-    "; Weather: Dry, Wet, Rain, Storm\r\n"
+    "; Weather: Dry, Wet, Rain, Storm (thunder, no rain), Storm+Rain\r\n"
     "Weather=Dry\r\n"
+    "; RainEverywhere: 1 = with Rain or Storm+Rain the rain falls on the whole map (not under roofs), 0 = only in\r\n"
+    "; the game's own rain areas (the south)\r\n"
+    "RainEverywhere=1\r\n"
     "; TimeProgression: On = the clock runs as in the event, Off = it stays at the chosen time\r\n"
     "TimeProgression=On\r\n"
     "\r\n"
@@ -1436,6 +1444,10 @@ void LoadConditions() {
     c.time = NameIndex(t, kTimeNames, kTimeCount, kNoon);
     GetPrivateProfileStringW(L"Conditions", L"Weather", L"Dry", t, 64, g_iniPath);
     c.weather = NameIndex(t, kWeatherNames, kWeatherCount, kDry);
+    if (!lstrcmpiW(t, L"StormRain") || !lstrcmpiW(t, L"Storm + Rain")) c.weather = kStormRain;
+    // v59: rain everywhere (an older ini: add the key and the new weather to the comment)
+    if (!GetPrivateProfileStringW(L"Conditions", L"RainEverywhere", L"", t, 64, g_iniPath))
+        WritePrivateProfileStringW(L"Conditions", L"RainEverywhere", L"1", g_iniPath);
     // time progression (v36; an older ini: add it, On = the behaviour of earlier helpers)
     if (!GetPrivateProfileStringW(L"Conditions", L"TimeProgression", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"Conditions", L"TimeProgression", L"On", g_iniPath);
@@ -2053,8 +2065,9 @@ int Hook_SetTimeOfDay(lua_State* L) {
     }
     if (top >= 6) {
         SetFlagArg(L, 4, c.weather != kDry);
-        SetFlagArg(L, 5, c.weather == kRain || c.weather == kStorm);
-        SetFlagArg(L, 6, c.weather == kStorm);
+        // v59: Storm = thunder without rain; Storm + Rain = both (rain everywhere: rain.inc)
+        SetFlagArg(L, 5, c.weather == kRain || c.weather == kStormRain);
+        SetFlagArg(L, 6, c.weather == kStorm || c.weather == kStormRain);
     }
     Log("conditions: %s, %s, time progression %s", kTimeNames[c.time], kWeatherLabels[c.weather],
         c.timeProgression ? "on" : "off");
@@ -2498,6 +2511,8 @@ bool Install(Binding& b, int slot) {
 #include "cops_safe.inc"
 // v56: parked cops, race lines and cops behind (section 16)
 #include "parked_cops.inc"
+// v59: rain everywhere (rain.inc header)
+#include "rain.inc"
 
 // Inline hook of the race intro setup: the first 15 bytes (no rip-relative operands) move to a trampoline.
 bool InstallIntroSetupHook() {
@@ -2999,7 +3014,7 @@ uint32_t SelectedVehicle() {
 }
 
 uint32_t TimeIcon(int t) { return t == kNight ? kIconMoon : (t == kDawn || t == kSunset) ? kIconSunSet : kIconSun; }
-uint32_t WeatherIconId(int w) { return w == kWet ? kIconWet : w == kRain ? kIconRain : w == kStorm ? kIconLightning : 0; }
+uint32_t WeatherIconId(int w) { return w == kWet ? kIconWet : w == kRain ? kIconRain : (w == kStorm || w == kStormRain) ? kIconLightning : 0; }
 
 // After each VM update: a Single Race challenge shows the class of the selected car as its tier.
 uint64_t Hook_CvmUpdate(uintptr_t vm) {
@@ -3317,6 +3332,7 @@ DWORD WINAPI Worker(LPVOID) {
     if (!InstallStreamWaitHook()) Log("intro streaming not hooked - intros may show unstreamed ground with few cars");
     InstallSafeRespawn();  // v55
     InstallParkedCops();   // v56
+    rain::Start();         // v59
     g_challengeDbOk = CheckBytes(kChallengeDbStateAt, kChallengeDbState, sizeof(kChallengeDbState)) &&
                       CheckBytes(kChallengeDbRootAt, kChallengeDbRoot, sizeof(kChallengeDbRoot));
     if (!g_challengeDbOk) Log("event records: challenge database: game code differs from the analysed build - AI count, medals and per-event settings are off");
@@ -3330,8 +3346,8 @@ DWORD WINAPI Worker(LPVOID) {
 }  // namespace
 
 const char* const kTimeNames[kTimeCount] = {"Dawn", "Morning", "Noon", "Afternoon", "Sunset", "Night"};
-const char* const kWeatherNames[kWeatherCount] = {"Dry", "Wet", "Rain", "Storm"};
-const char* const kWeatherLabels[kWeatherCount] = {"Dry", "Wet roads", "Rain", "Storm"};
+const char* const kWeatherNames[kWeatherCount] = {"Dry", "Wet", "Rain", "Storm", "Storm+Rain"};
+const char* const kWeatherLabels[kWeatherCount] = {"Dry", "Wet roads", "Rain", "Storm", "Storm + Rain"};
 const float kTimeHours[kTimeCount] = {6.0f, 9.0f, 12.0f, 15.5f, 19.5f, 23.0f};  // Event Randomizer's presets
 const char* const kWeaponsModeNames[kWeaponsModeCount] = {"Classic", "Custom"};
 const char* const kEventModeNames[kEventModeCount] = {"Race", "HotPursuit", "CopHotPursuit"};
@@ -3456,7 +3472,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 58 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 59 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
