@@ -108,12 +108,42 @@ const BalRecordDefaults* RecordDefaults(uint32_t id) {
     return nullptr;
 }
 
-uint32_t DefaultWord(int mode, int d, int f, int car) {
+// v61 (claude/single-race-cop-tuning.md): racer Hot Pursuit cop defaults tuned from tester feedback, in place of
+// the career records' values. AggressionDelay (s), Unknown_4efc142b (aim / ramming accuracy, lower = closer to the
+// target; near 0 is best), Unknown_ce85c0ee (how fast a cop may close in; low = a "dead zone" around the player),
+// Unknown_60f63364 (how soon cops start pressing and ramming; low = they pace alongside). All within the career
+// records' own ranges. UseShortcuts stays the record's.
+const float kTunedCops[kDifficultyCount][4][kCars] = {
+    {{2.5f, 2.5f, 2.5f, 2.5f, 2.5f, 2.5f, 2.5f},
+     {40, 40, 30, 30, 40, 40, 40},
+     {200, 200, 200, 200, 200, 200, 200},
+     {35, 35, 40, 40, 35, 35, 35}},
+    {{2, 2, 1.5f, 1.5f, 2, 2, 2},
+     {20, 20, 10, 10, 20, 20, 20},
+     {230, 230, 230, 250, 230, 230, 230},
+     {45, 45, 45, 55, 45, 45, 45}},
+    {{1.5f, 1.5f, 1.5f, 1.5f, 1.5f, 1.5f, 1.5f},
+     {10, 10, 0, 0, 10, 10, 10},
+     {250, 250, 270, 270, 270, 250, 250},
+     {50, 50, 55, 55, 50, 50, 50}},
+};
+
+uint32_t RecordWord(int mode, int d, int f, int car) {  // the record's own value (the pre-v61 default)
     const BalField& b = kBalFields[f];
     const BalRecordDefaults* r = RecordDefaults(PresetRecordId(mode, d, b.kind));
     if (!r) return 0;
     uint32_t w = b.perCar ? r->entry[car][b.off / 4] : r->top[b.off / 4];
     return b.type == kBtFlag ? (w & 0xFF ? 1 : 0) : w;
+}
+
+uint32_t DefaultWord(int mode, int d, int f, int car) {
+    const BalField& b = kBalFields[f];
+    if (mode == kBmHotPursuit && b.kind == kBkCops && b.off < 0x10) {
+        uint32_t w;
+        memcpy(&w, &kTunedCops[d][b.off / 4][car], 4);
+        return w;
+    }
+    return RecordWord(mode, d, f, car);
 }
 
 float WordFloat(uint32_t w) {
@@ -381,9 +411,54 @@ void MigrateHardCopRespawn() {
     WritePrivateProfileStringW(L"Updates", L"HardCopRespawn45", L"1", g_iniPath);
 }
 
+// v61: the tuned cop defaults replace the record values in an ini, once ([Updates] CopTuning61=1), but only keys that
+// still hold the old (record) values; a key the player changed stays.
+void MigrateCopTuning() {
+    if (GetPrivateProfileIntW(L"Updates", L"CopTuning61", 0, g_iniPath)) return;
+    int changed = 0;
+    for (int d = 0; d < kDifficultyCount; ++d) {
+        wchar_t sec[64];
+        SectionName(sec, 64, kBmSection[kBmHotPursuit], d);
+        for (int f = 0; f < kBalFieldCount; ++f) {
+            const BalField& b = kBalFields[f];
+            if (b.kind != kBkCops || b.off >= 0x10) continue;
+            wchar_t k[64], w[512];
+            MultiByteToWideChar(CP_ACP, 0, b.key, -1, k, 64);
+            if (GetPrivateProfileStringW(sec, k, L"\x01", w, 512, g_iniPath) == 1 && w[0] == 1) continue;  // no key
+            char v[512];
+            WideCharToMultiByte(CP_ACP, 0, w, -1, v, sizeof v, nullptr, nullptr);
+            v[sizeof v - 1] = 0;
+            double x[kCars];
+            int c = ParseList(v, x, kCars);
+            if (c != 1 && c != kCars) continue;
+            bool old = true;
+            for (int i = 0; i < kCars && old; ++i) {
+                float o = WordFloat(RecordWord(kBmHotPursuit, d, f, i)), e = (float)x[c == 1 ? 0 : i];
+                if (e - o > 0.001f || o - e > 0.001f) old = false;
+            }
+            if (!old) continue;
+            char def[256] = "";
+            for (int i = 0; i < kCars; ++i) {
+                char one[32];
+                FormatWord(one, sizeof(one), b.type, DefaultWord(kBmHotPursuit, d, f, i));
+                size_t l = strlen(def);
+                _snprintf(def + l, sizeof(def) - l - 1, "%s%s", i ? ", " : "", one);
+            }
+            wchar_t dw[512];
+            MultiByteToWideChar(CP_ACP, 0, def, -1, dw, 512);
+            WritePrivateProfileStringW(sec, k, dw, g_iniPath);
+            Log("ini: [%ls] %s %s (the old default) -> %s", sec, b.key, v, def);
+            ++changed;
+        }
+    }
+    WritePrivateProfileStringW(L"Updates", L"CopTuning61", L"1", g_iniPath);
+    Log("ini: tuned cop defaults (helper 61): %d key(s) updated", changed);
+}
+
 void LoadDifficultyIni() {
     int oldRespawn = MigrateCopRespawnTime();
     MigrateHardCopRespawn();  // v60
+    MigrateCopTuning();       // v61
     // the help block before the first section is created
     {
         wchar_t t[8];

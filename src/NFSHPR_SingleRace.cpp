@@ -166,6 +166,9 @@
 //      driving at him (ONCOMING, with the last placement the helper knows of), and once per event the player's
 //      transform rows vs his direction of travel (to learn which row is forward).
 //
+// v61 (2026-12-19): racer Hot Pursuit cop defaults tuned from tester feedback (balancing.inc kTunedCops):
+//   Cops.AggressionDelay, Unknown_4efc142b, Unknown_ce85c0ee and Unknown_60f63364 per difficulty instead of the career
+//   records' values. Keys still at the old values are updated once ([Updates] CopTuning61=1).
 // v60 (2026-12-19, claude/single-race-cop-tuning.md): a) Hot Pursuit Hard CopRespawnTime default 90 -> 45 s (two cops
 //   wrecked at once left Hard with fewer cops than Medium for 90 s); an ini still at 90 is set to 45 once ([Updates]
 //   HardCopRespawn45=1 marks it done). b) Stuck-cop watchdog: a cop the game moves back and forth between two far spots
@@ -3478,7 +3481,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 60 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 61 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
