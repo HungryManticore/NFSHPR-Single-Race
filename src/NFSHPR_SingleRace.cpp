@@ -166,6 +166,12 @@
 //      driving at him (ONCOMING, with the last placement the helper knows of), and once per event the player's
 //      transform rows vs his direction of travel (to learn which row is forward).
 //
+// v60 (2026-12-19, claude/single-race-cop-tuning.md): a) Hot Pursuit Hard CopRespawnTime default 90 -> 45 s (two cops
+//   wrecked at once left Hard with fewer cops than Medium for 90 s); an ini still at 90 is set to 45 once ([Updates]
+//   HardCopRespawn45=1 marks it done). b) Stuck-cop watchdog: a cop the game moves back and forth between two far spots
+//   (each jump restarted the stuck timer) is re-placed behind the player after three jumps back (PING-PONG in the log).
+//   c) Cop tracker: every 10 s the player's progress and each cop's distance to the player and average speed, in the
+//   HP2010 port's format.
 // v59: rain everywhere (rain.inc, merged from the test plugin NFSHPR_RainEverywhere.asi): with Weather Rain or
 //      Storm + Rain the rain falls on the whole map, not only in the game's own rain areas, and not under roofs.
 //      Weather Storm is now thunder without rain (isRain off); the new Storm + Rain (ini Storm+Rain) is the old Storm.
@@ -2101,7 +2107,7 @@ struct DifficultyPreset {
     uint32_t raceBalancing, profile, shortcuts, cops;  // BALANCINGDATA ids
     float playerToughnessScale;
     float copRespawnSeconds;   // Hot Pursuit (with UseDelayCopRespawn = true): seconds until a wrecked cop comes
-                               // back; default 60 / 60 / 90, ini [Difficulty.HotPursuit.<D>] CopRespawnTime (v53)
+                               // back; default 60 / 60 / 45 (v60; Hard was 90), ini [Difficulty.HotPursuit.<D>] CopRespawnTime (v53)
     float racerToughness;      // Hot Pursuit AI racers
     float copToughness[6];     // Hot Pursuit cops 1-6 (bundle v10: all start with the pack; before v10 the
                                // 3rd / 4th joined at 35 % / 66 %)
@@ -2117,7 +2123,7 @@ const DifficultyPreset kHotPursuitPresets[kDifficultyCount] = {
      {0.3f, 0.38f, 0.38f, 0.38f, 0.3f, 0.38f}},
     // v53: Hard keeps Hard's cops (1070057) and toughness but uses Medium's racer records (career 1070090, class 3):
     // with Hard's own (1070059 / 1070061 / 1070063) the 1st AI racer pulled away (as in the HP2010 port, 16.6)
-    {"career Hot Pursuit 1070008 (class 5) cops, 1070090 (class 3) racers", 1136024, 1136043, 1136006, 1070057, 4.0f, 90.0f, 0.35f,
+    {"career Hot Pursuit 1070008 (class 5) cops, 1070090 (class 3) racers", 1136024, 1136043, 1136006, 1070057, 4.0f, 45.0f, 0.35f,
      {0.5f, 0.5f, 0.45f, 0.45f, 0.5f, 0.5f}},
 };
 
@@ -3472,7 +3478,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 59 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 60 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;

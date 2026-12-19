@@ -442,6 +442,16 @@ struct Watch {
     bool have;
     DWORD lastJumpLog, follUntil, lastOncoming;
     float fx, fz;
+    // v60 ping-pong fix: last sample (kept whatever CopTracker is), where the last jump of over 60 m came from, how
+    // many jumps in a row went back to the spot before
+    float qx, qy, qz, jfx, jfz, jtx, jtz;
+    bool qHave;
+    DWORD jt;
+    int pp;
+    // v60 10 s summary: path driven (jumps left out) and the last state seen
+    float path, lastDp;
+    DWORD lastSeen;
+    uint8_t state;  // 0 not seen, 1 chasing, 2 wrecked / busted / respawn pending
 };
 Watch g_watch[8];
 float g_plx, g_ply, g_plz, g_phx, g_phz = 1;  // player position sample / heading (unit, xz)
@@ -596,6 +606,86 @@ void Track(Watch& w, uintptr_t world, int comp, int player, const Comp& c, const
     }
 }
 
+// v60: the game sometimes moves a far cop back and forth between two spots hundreds of metres apart, twice a second,
+// for 5-15 s (HP2010 16.20 log: cops 5 and 7, 500-1100 m from the player; NFSHPR 11:18: cop 7, 508 m). Every jump
+// restarted the stuck timer, so the watchdog only freed it once the jumping stopped. After three jumps in a row that go
+// back to the spot before (each within 2.5 s), the cop is re-placed 150-350 m behind the player on the race line, as a
+// wreck respawn is (CopRespawnPosition=Behind). Counts towards the 10 fixes per cop and event; 10 s cooldown.
+void PingPongFix(Watch& w, uintptr_t world, int comp, int player, const Comp& c, float dp, DWORD now) {
+    float rd = parked::RaceDistance(world), dtf = parked::Dtf(world, player);
+    if (rd > 0 && dtf >= 0 && dtf < rd) {
+        float sp = rd - dtf;
+        static const float kBack[] = {200.f, 250.f, 150.f, 300.f, 350.f};
+        static const float kSide[] = {0.f, 0.75f, -0.75f, 1.5f, -1.5f, 2.25f, -2.25f, 3.f, -3.f};
+        char why[64];
+        g_occSelf = comp;
+        struct OccReset { ~OccReset() { g_occSelf = -1; } } occReset;
+        for (float back : kBack) {
+            float q[3], t[2], gy;
+            if (sp - back < 30.f || !parked::RouteAt(sp - back, rd, q, t)) continue;
+            if (!WorldFor(q[0] - 40, q[2] - 40, q[0] + 40, q[2] + 40)) continue;
+            for (float sh : kSide) {
+                float bx = q[0] + t[1] * sh, bz = q[2] - t[0] * sh;
+                if (!SpotClear(bx, q[1], bz, t[0], t[1], gy, why, sizeof why)) continue;
+                alignas(16) float pos[4] = {bx, gy + 0.5f, bz, 1.f};
+                alignas(16) float dir[4] = {t[0], 0.f, t[1], 0.f};
+                Log("cops: %6.1f s  cop %d PING-PONG: moved back and forth %d times between (%.0f, %.0f) and (%.0f, %.0f), "
+                    "%.0f m from the player - re-placed %.0f m behind the player on the race line at (%.0f, %.0f, %.0f)",
+                    Secs(), comp, w.pp + 1, w.jtx, w.jtz, c.x, c.z, dp, back, pos[0], pos[1], pos[2]);
+                ((Fn_Teleport)(g_base + kRvaTeleport))(world + kOffTeleportSys, comp, pos, dir, 0.f, 0, 0);
+                ++w.fixes;
+                NoteSrc(comp, "ping-pong fix", bx, bz);
+                w.have = false;
+                w.qHave = false;
+                w.pp = 0;
+                w.placed = true;
+                w.px = bx; w.pz = bz; w.phx = t[0]; w.phz = t[1];
+                w.cooldownUntil = now + 10000;
+                w.stillSince = now;
+                return;
+            }
+        }
+    }
+    Log("cops: %6.1f s  cop %d PING-PONG: moved back and forth %d times between (%.0f, %.0f) and (%.0f, %.0f), %.0f m from "
+        "the player - no clear spot 150-350 m behind the player on the race line, left where it is", Secs(), comp, w.pp + 1,
+        w.jtx, w.jtz, c.x, c.z, dp);
+    w.pp = 0;
+    w.cooldownUntil = now + 5000;
+}
+
+// v60: every 10 s from the start (with [Log] CopTracker), in the HP2010 port's format, to compare the two games: the
+// player's progress and, per cop, its distance to the player and its average speed over the 10 s (jumps left out).
+DWORD g_sumT;
+void Summary(uintptr_t world, int player, DWORD now) {
+    if (!g_trackOn || !g_started) {
+        g_sumT = now;
+        for (Watch& v : g_watch) v.path = 0;
+        return;
+    }
+    if (now - g_sumT < 10000) return;
+    float secs = (now - g_sumT) / 1000.f;
+    g_sumT = now;
+    float rd = parked::RaceDistance(world), dtf = parked::Dtf(world, player);
+    int nNear = 0, nActive = 0;
+    for (int k = 0; k < 8; ++k) {
+        const Watch& v = g_watch[k];
+        if (v.state == 1 && now - v.lastSeen < 2000) { ++nActive; if (v.lastDp <= 300.f) ++nNear; }
+    }
+    if (rd > 0 && dtf >= 0)
+        Log("cops: %6.1f s  player %d: progress %d %% (%.0f m to finish of %.0f); %d cops chasing, %d within 300 m of the player",
+            Secs(), player, (int)(100.f * (rd - dtf) / rd), dtf, rd, nActive, nNear);
+    else
+        Log("cops: %6.1f s  player %d: %d cops chasing, %d within 300 m of the player", Secs(), player, nActive, nNear);
+    for (int k = 0; k < 8; ++k) {
+        Watch& v = g_watch[k];
+        if (!v.state) continue;
+        if (now - v.lastSeen >= 2000) Log("cops:           cop %d: not seen for %.0f s", k, (now - v.lastSeen) / 1000.f);
+        else if (v.state == 2) Log("cops:           cop %d: WRECKED, to player %.0f m", k, v.lastDp);
+        else Log("cops:           cop %d: to player %.0f m, avg %.0f km/h", k, v.lastDp, v.path / secs * 3.6f);
+        v.path = 0;
+    }
+}
+
 void Watchdog(uintptr_t self) {
     int comp = -1;
     uintptr_t world = 0;
@@ -606,6 +696,7 @@ void Watchdog(uintptr_t self) {
         memset(g_watch, 0, sizeof g_watch);
         g_plHave = g_pl0Have = g_started = false;
         g_calLogged = false;
+        g_sumT = now;
     }
     int player = -1;
     if (!SafeRead(world + kOffPlayer, &player, 4) || player < 0 || player >= 8 || player == comp) return;
@@ -632,6 +723,7 @@ void Watchdog(uintptr_t self) {
             g_plHave = true;
             g_plt = now;
         }
+        Summary(world, player, now);  // v60
     }
     Watch& w = g_watch[comp];
     if (now - w.lastSample < 250) return;
@@ -644,13 +736,50 @@ void Watchdog(uintptr_t self) {
     Comp c;
     if (wrecked || busted || (pend & 4) || !ReadComp(world, comp, c) || !c.cop || !ReadComp(world, player, P)) {
         w.have = false;
+        w.qHave = false;
+        w.pp = 0;
         w.follUntil = 0;
+        if (wrecked || busted || (pend & 4)) {
+            w.state = 2;
+            w.lastSeen = now;
+            Comp k, Q;
+            if (ReadComp(world, comp, k) && ReadComp(world, player, Q)) {
+                float ex = k.x - Q.x, ey = k.y - Q.y, ez = k.z - Q.z;
+                w.lastDp = coll::Sqrtf(ex * ex + ey * ey + ez * ez);
+            }
+        }
         return;
     }
     float dpx = c.x - P.x, dpy = c.y - P.y, dpz = c.z - P.z, dp = coll::Sqrtf(dpx * dpx + dpy * dpy + dpz * dpz);
+    // v60: path for the 10 s summary, and the back-and-forth jumps
+    bool qJump = false;
+    if (w.qHave) {
+        float dx = c.x - w.qx, dy = c.y - w.qy, dz = c.z - w.qz, d = coll::Sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d > 60.f) {
+            qJump = true;
+            float bx = c.x - w.jfx, bz = c.z - w.jfz;
+            bool backAgain = w.jt && now - w.jt < 2500 && bx * bx + bz * bz < 15.f * 15.f;
+            w.pp = backAgain ? w.pp + 1 : 0;
+            w.jtx = w.jfx; w.jtz = w.jfz;  // the other spot of the pair
+            w.jfx = w.qx; w.jfz = w.qz;
+            w.jt = now;
+        } else {
+            w.path += d;
+            if (w.jt && now - w.jt > 2500) w.pp = 0;
+        }
+    }
+    w.qx = c.x; w.qy = c.y; w.qz = c.z;
+    w.qHave = true;
+    w.state = 1;
+    w.lastDp = dp;
+    w.lastSeen = now;
     if (g_trackOn) Track(w, world, comp, player, c, P, dp, now);
     if (!(g_watchdog && g_indexOk)) return;
     if (!g_started) { w.stillSince = now; w.sx = c.x; w.sy = c.y; w.sz = c.z; return; }
+    if (qJump && w.pp >= 3) {
+        if ((int)(now - w.cooldownUntil) >= 0 && w.fixes < 10) PingPongFix(w, world, comp, player, c, dp, now);
+        return;
+    }
     float mx = c.x - w.sx, my = c.y - w.sy, mz = c.z - w.sz;
     if (coll::Sqrtf(mx * mx + my * my + mz * mz) > 2.f) {
         w.stillSince = now; w.sx = c.x; w.sy = c.y; w.sz = c.z;

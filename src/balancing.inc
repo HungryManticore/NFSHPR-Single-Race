@@ -365,8 +365,25 @@ int MigrateCopRespawnTime() {
 
 // Reads every difficulty section (adding what is missing with the defaults). At start-up and at every Single Race
 // launch.
+// v60: Hot Pursuit Hard's CopRespawnTime default went from 90 to 45 s. An ini that still has 90 there (the old default)
+// is set to 45, once: [Updates] HardCopRespawn45=1 marks it done, so a 90 put back by hand stays.
+void MigrateHardCopRespawn() {
+    if (GetPrivateProfileIntW(L"Updates", L"HardCopRespawn45", 0, g_iniPath)) return;
+    wchar_t t[64];
+    if (GetPrivateProfileStringW(L"Difficulty.HotPursuit.Hard", L"CopRespawnTime", L"", t, 64, g_iniPath)) {
+        const wchar_t* q = t;
+        while (*q == L' ' || *q == L'\t') ++q;
+        if (q[0] == L'9' && q[1] == L'0' && (!q[2] || q[2] == L' ' || q[2] == L'\t' || (q[2] == L'.' && (!q[3] || q[3] == L'0')))) {
+            WritePrivateProfileStringW(L"Difficulty.HotPursuit.Hard", L"CopRespawnTime", L"45", g_iniPath);
+            Log("ini: [Difficulty.HotPursuit.Hard] CopRespawnTime 90 (the old default) -> 45");
+        }
+    }
+    WritePrivateProfileStringW(L"Updates", L"HardCopRespawn45", L"1", g_iniPath);
+}
+
 void LoadDifficultyIni() {
     int oldRespawn = MigrateCopRespawnTime();
+    MigrateHardCopRespawn();  // v60
     // the help block before the first section is created
     {
         wchar_t t[8];
