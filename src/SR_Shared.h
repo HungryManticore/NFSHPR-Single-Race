@@ -5,7 +5,7 @@
 
 // Time of day presets (start hours as in NFSHPR Event Randomizer's preset buttons) and weather.
 enum TimeOfDay { kDawn, kMorning, kNoon, kAfternoon, kSunset, kNight, kTimeCount };
-enum Weather { kDry, kWet, kRain, kStorm, kWeatherCount };
+enum Weather { kDry, kWet, kRain, kStorm, kStormRain, kWeatherCount };  // v59: Storm = no rain, Storm + Rain
 // Event mode chosen in the overlay: the picker lists each route once (its Race), and the helper launches
 // the route's Race, racer-side Hot Pursuit or (v29) cop-side Hot Pursuit.
 enum EventMode { kModeRace, kModeHotPursuit, kModeCopPursuit, kEventModeCount };
@@ -57,8 +57,8 @@ const int kCopRacersMin = 1, kCopRacersMax = 7, kDefaultCopRacers = 7;
 extern const char* const kEventModeNames[kEventModeCount];   // "Race", "HotPursuit", "CopHotPursuit" (ini values)
 extern const char* const kEventModeLabels[kEventModeCount];  // "Race", "Hot Pursuit (Racer)", "Hot Pursuit (Cop)" (menu text)
 extern const char* const kTimeNames[kTimeCount];      // "Dawn", ... (ini values)
-extern const char* const kWeatherNames[kWeatherCount];  // "Dry", "Wet", "Rain", "Storm" (ini values)
-extern const char* const kWeatherLabels[kWeatherCount]; // "Dry", "Wet roads", "Rain", "Storm" (menu text)
+extern const char* const kWeatherNames[kWeatherCount];  // "Dry", "Wet", "Rain", "Storm", "Storm+Rain" (ini values)
+extern const char* const kWeatherLabels[kWeatherCount]; // "Dry", "Wet roads", "Rain", "Storm", "Storm + Rain" (menu text)
 extern const float kTimeHours[kTimeCount];
 extern const char* const kWeaponsModeNames[kWeaponsModeCount];  // "Classic", "Custom" (ini values)
 extern const char* const kWeaponKeys[kWeaponCount];    // ini keys

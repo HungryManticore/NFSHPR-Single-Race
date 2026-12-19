@@ -157,6 +157,29 @@
 //
 // v57: leftovers removed - the pre-v52 start-slot tables and the diagnostic logging of v43-v56 investigations.
 //
+// v58: wrong-way cops (claude/hpr-wrong-way-cops.md). a) The cop respawn behind the player no longer takes its point and
+//      direction from a seam of the learned race line (bins recorded with different lag; the line jumps back 100-330 m
+//      there and the direction across it points backwards): a learned point counts only with both neighbour steps under
+//      45 m and its direction agreeing with the estimated line, else the estimated line is used. b) Cop tracker (ini
+//      [Log] CopTracker, default 1): logs the game's own moves of far cops (where they land relative to the player on
+//      the race line, transform rows vs the race direction, and how they drive 1.5 s later), cops ahead of the player
+//      driving at him (ONCOMING, with the last placement the helper knows of), and once per event the player's
+//      transform rows vs his direction of travel (to learn which row is forward).
+//
+// v61 (2026-12-19): racer Hot Pursuit cop defaults tuned from tester feedback (balancing.inc kTunedCops):
+//   Cops.AggressionDelay, Unknown_4efc142b, Unknown_ce85c0ee and Unknown_60f63364 per difficulty instead of the career
+//   records' values. Keys still at the old values are updated once ([Updates] CopTuning61=1).
+// v60 (2026-12-19, claude/single-race-cop-tuning.md): a) Hot Pursuit Hard CopRespawnTime default 90 -> 45 s (two cops
+//   wrecked at once left Hard with fewer cops than Medium for 90 s); an ini still at 90 is set to 45 once ([Updates]
+//   HardCopRespawn45=1 marks it done). b) Stuck-cop watchdog: a cop the game moves back and forth between two far spots
+//   (each jump restarted the stuck timer) is re-placed behind the player after three jumps back (PING-PONG in the log).
+//   c) Cop tracker: every 10 s the player's progress and each cop's distance to the player and average speed, in the
+//   HP2010 port's format.
+// v59: rain everywhere (rain.inc, merged from the test plugin NFSHPR_RainEverywhere.asi): with Weather Rain or
+//      Storm + Rain the rain falls on the whole map, not only in the game's own rain areas, and not under roofs.
+//      Weather Storm is now thunder without rain (isRain off); the new Storm + Rain (ini Storm+Rain) is the old Storm.
+//      ini [Conditions] RainEverywhere=1 (0 = off).
+//
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
 
@@ -1317,8 +1340,11 @@ const char kDefaultIni[] =
     "; Single Race events. Set in the overlay on the event picker (F5, or the RACE SETTINGS prompt on the picker).\r\n"
     "; TimeOfDay: Dawn, Morning, Noon, Afternoon, Sunset, Night\r\n"
     "TimeOfDay=Noon\r\n"
-    "; Weather: Dry, Wet, Rain, Storm\r\n"
+    "; Weather: Dry, Wet, Rain, Storm (thunder, no rain), Storm+Rain\r\n"
     "Weather=Dry\r\n"
+    "; RainEverywhere: 1 = with Rain or Storm+Rain the rain falls on the whole map (not under roofs), 0 = only in\r\n"
+    "; the game's own rain areas (the south)\r\n"
+    "RainEverywhere=1\r\n"
     "; TimeProgression: On = the clock runs as in the event, Off = it stays at the chosen time\r\n"
     "TimeProgression=On\r\n"
     "\r\n"
@@ -1357,7 +1383,9 @@ const char kDefaultIni[] =
     "\r\n"
     "[Log]\r\n"
     "; 1 = write NFSHPR_SingleRace.log next to the asi, 0 = no log. Read at game start.\r\n"
-    "Enabled=1\r\n";
+    "Enabled=1\r\n"
+    "; 1 = log the game's moves of far cops and cops driving at you in Hot Pursuit (cops: ... lines).\r\n"
+    "CopTracker=1\r\n";
 
 CRITICAL_SECTION g_condLock;
 Conditions g_cond = {kModeRace, kNoon, kDry, kWeaponsClassic, {2, 2, 1, 1, 2, 2, 2, 1}, VK_F5, 0, kMedium,
@@ -1425,6 +1453,10 @@ void LoadConditions() {
     c.time = NameIndex(t, kTimeNames, kTimeCount, kNoon);
     GetPrivateProfileStringW(L"Conditions", L"Weather", L"Dry", t, 64, g_iniPath);
     c.weather = NameIndex(t, kWeatherNames, kWeatherCount, kDry);
+    if (!lstrcmpiW(t, L"StormRain") || !lstrcmpiW(t, L"Storm + Rain")) c.weather = kStormRain;
+    // v59: rain everywhere (an older ini: add the key and the new weather to the comment)
+    if (!GetPrivateProfileStringW(L"Conditions", L"RainEverywhere", L"", t, 64, g_iniPath))
+        WritePrivateProfileStringW(L"Conditions", L"RainEverywhere", L"1", g_iniPath);
     // time progression (v36; an older ini: add it, On = the behaviour of earlier helpers)
     if (!GetPrivateProfileStringW(L"Conditions", L"TimeProgression", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"Conditions", L"TimeProgression", L"On", g_iniPath);
@@ -2042,8 +2074,9 @@ int Hook_SetTimeOfDay(lua_State* L) {
     }
     if (top >= 6) {
         SetFlagArg(L, 4, c.weather != kDry);
-        SetFlagArg(L, 5, c.weather == kRain || c.weather == kStorm);
-        SetFlagArg(L, 6, c.weather == kStorm);
+        // v59: Storm = thunder without rain; Storm + Rain = both (rain everywhere: rain.inc)
+        SetFlagArg(L, 5, c.weather == kRain || c.weather == kStormRain);
+        SetFlagArg(L, 6, c.weather == kStorm || c.weather == kStormRain);
     }
     Log("conditions: %s, %s, time progression %s", kTimeNames[c.time], kWeatherLabels[c.weather],
         c.timeProgression ? "on" : "off");
@@ -2077,7 +2110,7 @@ struct DifficultyPreset {
     uint32_t raceBalancing, profile, shortcuts, cops;  // BALANCINGDATA ids
     float playerToughnessScale;
     float copRespawnSeconds;   // Hot Pursuit (with UseDelayCopRespawn = true): seconds until a wrecked cop comes
-                               // back; default 60 / 60 / 90, ini [Difficulty.HotPursuit.<D>] CopRespawnTime (v53)
+                               // back; default 60 / 60 / 45 (v60; Hard was 90), ini [Difficulty.HotPursuit.<D>] CopRespawnTime (v53)
     float racerToughness;      // Hot Pursuit AI racers
     float copToughness[6];     // Hot Pursuit cops 1-6 (bundle v10: all start with the pack; before v10 the
                                // 3rd / 4th joined at 35 % / 66 %)
@@ -2093,7 +2126,7 @@ const DifficultyPreset kHotPursuitPresets[kDifficultyCount] = {
      {0.3f, 0.38f, 0.38f, 0.38f, 0.3f, 0.38f}},
     // v53: Hard keeps Hard's cops (1070057) and toughness but uses Medium's racer records (career 1070090, class 3):
     // with Hard's own (1070059 / 1070061 / 1070063) the 1st AI racer pulled away (as in the HP2010 port, 16.6)
-    {"career Hot Pursuit 1070008 (class 5) cops, 1070090 (class 3) racers", 1136024, 1136043, 1136006, 1070057, 4.0f, 90.0f, 0.35f,
+    {"career Hot Pursuit 1070008 (class 5) cops, 1070090 (class 3) racers", 1136024, 1136043, 1136006, 1070057, 4.0f, 45.0f, 0.35f,
      {0.5f, 0.5f, 0.45f, 0.45f, 0.5f, 0.5f}},
 };
 
@@ -2487,6 +2520,8 @@ bool Install(Binding& b, int slot) {
 #include "cops_safe.inc"
 // v56: parked cops, race lines and cops behind (section 16)
 #include "parked_cops.inc"
+// v59: rain everywhere (rain.inc header)
+#include "rain.inc"
 
 // Inline hook of the race intro setup: the first 15 bytes (no rip-relative operands) move to a trampoline.
 bool InstallIntroSetupHook() {
@@ -2988,7 +3023,7 @@ uint32_t SelectedVehicle() {
 }
 
 uint32_t TimeIcon(int t) { return t == kNight ? kIconMoon : (t == kDawn || t == kSunset) ? kIconSunSet : kIconSun; }
-uint32_t WeatherIconId(int w) { return w == kWet ? kIconWet : w == kRain ? kIconRain : w == kStorm ? kIconLightning : 0; }
+uint32_t WeatherIconId(int w) { return w == kWet ? kIconWet : w == kRain ? kIconRain : (w == kStorm || w == kStormRain) ? kIconLightning : 0; }
 
 // After each VM update: a Single Race challenge shows the class of the selected car as its tier.
 uint64_t Hook_CvmUpdate(uintptr_t vm) {
@@ -3306,6 +3341,7 @@ DWORD WINAPI Worker(LPVOID) {
     if (!InstallStreamWaitHook()) Log("intro streaming not hooked - intros may show unstreamed ground with few cars");
     InstallSafeRespawn();  // v55
     InstallParkedCops();   // v56
+    rain::Start();         // v59
     g_challengeDbOk = CheckBytes(kChallengeDbStateAt, kChallengeDbState, sizeof(kChallengeDbState)) &&
                       CheckBytes(kChallengeDbRootAt, kChallengeDbRoot, sizeof(kChallengeDbRoot));
     if (!g_challengeDbOk) Log("event records: challenge database: game code differs from the analysed build - AI count, medals and per-event settings are off");
@@ -3319,8 +3355,8 @@ DWORD WINAPI Worker(LPVOID) {
 }  // namespace
 
 const char* const kTimeNames[kTimeCount] = {"Dawn", "Morning", "Noon", "Afternoon", "Sunset", "Night"};
-const char* const kWeatherNames[kWeatherCount] = {"Dry", "Wet", "Rain", "Storm"};
-const char* const kWeatherLabels[kWeatherCount] = {"Dry", "Wet roads", "Rain", "Storm"};
+const char* const kWeatherNames[kWeatherCount] = {"Dry", "Wet", "Rain", "Storm", "Storm+Rain"};
+const char* const kWeatherLabels[kWeatherCount] = {"Dry", "Wet roads", "Rain", "Storm", "Storm + Rain"};
 const float kTimeHours[kTimeCount] = {6.0f, 9.0f, 12.0f, 15.5f, 19.5f, 23.0f};  // Event Randomizer's presets
 const char* const kWeaponsModeNames[kWeaponsModeCount] = {"Classic", "Custom"};
 const char* const kEventModeNames[kEventModeCount] = {"Race", "HotPursuit", "CopHotPursuit"};
@@ -3445,7 +3481,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 57 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 61 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;

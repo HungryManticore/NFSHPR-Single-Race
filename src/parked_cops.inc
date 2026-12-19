@@ -254,29 +254,77 @@ bool RoutePut(float sv, float x, float y, float z) {  // (lock held)
 }
 // A point on the race line at route distance sv and the race direction there: the learned line where it has the point
 // and its neighbours, else the estimated one (scaled to the race distance rd). Takes the lock.
+// v58: the learned line has seams where a bin's neighbours were recorded by competitors with a different lag (the line
+// jumps back 100-330 m between two bins); the tangent across a seam points backwards. A learned point is used only when
+// both steps to its neighbours are under 45 m and its direction agrees with the estimated line (cos >= 0.5).
 bool RouteAt(float sv, float rd, float p[3], float t[2]) {
     RouteLock lk;
     LONG key = RouteKey(g_launchedEvent);
     if (key < 0) return false;
     RouteUse(key);
+    float ep[3] = {0, 0, 0}, et[2] = {0, 0};
+    bool estOk = false;
+    if (g_estN >= 3 && rd > 0 && g_estTotal > 100.f) {
+        float se = sv * g_estTotal / rd;
+        int i = 1;
+        while (i + 1 < g_estN && g_est[i].s < se) ++i;
+        if (i + 1 < g_estN) {
+            float tx = g_est[i + 1].x - g_est[i - 1].x, tz = g_est[i + 1].z - g_est[i - 1].z, tl = coll::Sqrtf(tx * tx + tz * tz);
+            if (tl > 5.f) {
+                ep[0] = g_est[i].x; ep[1] = g_est[i].y; ep[2] = g_est[i].z;
+                et[0] = tx / tl; et[1] = tz / tl;
+                estOk = true;
+            }
+        }
+    }
     int b = (int)(sv / kBin);
     if (sv >= 0 && b >= 1 && b + 1 < g_binN && g_bins[b].have && g_bins[b - 1].have && g_bins[b + 1].have) {
-        float tx = g_bins[b + 1].x - g_bins[b - 1].x, tz = g_bins[b + 1].z - g_bins[b - 1].z, tl = coll::Sqrtf(tx * tx + tz * tz);
-        if (tl > 5.f) {
-            p[0] = g_bins[b].x; p[1] = g_bins[b].y; p[2] = g_bins[b].z;
+        const Bin &a = g_bins[b - 1], &m = g_bins[b], &n = g_bins[b + 1];
+        float s1x = m.x - a.x, s1z = m.z - a.z, s2x = n.x - m.x, s2z = n.z - m.z;
+        float tx = n.x - a.x, tz = n.z - a.z, tl = coll::Sqrtf(tx * tx + tz * tz);
+        bool ok = tl > 5.f && s1x * s1x + s1z * s1z < 45.f * 45.f && s2x * s2x + s2z * s2z < 45.f * 45.f;
+        if (ok && estOk && (tx * et[0] + tz * et[1]) / tl < 0.5f) ok = false;
+        if (ok) {
+            p[0] = m.x; p[1] = m.y; p[2] = m.z;
             t[0] = tx / tl; t[1] = tz / tl;
             return true;
         }
     }
-    if (g_estN < 3 || rd <= 0) return false;
-    float se = sv * g_estTotal / rd;
-    int i = 1;
-    while (i + 1 < g_estN && g_est[i].s < se) ++i;
-    if (i + 1 >= g_estN) return false;
-    float tx = g_est[i + 1].x - g_est[i - 1].x, tz = g_est[i + 1].z - g_est[i - 1].z, tl = coll::Sqrtf(tx * tx + tz * tz);
-    if (!(tl > 5.f)) return false;
-    p[0] = g_est[i].x; p[1] = g_est[i].y; p[2] = g_est[i].z;
-    t[0] = tx / tl; t[1] = tz / tl;
+    if (!estOk) return false;
+    p[0] = ep[0]; p[1] = ep[1]; p[2] = ep[2];
+    t[0] = et[0]; t[1] = et[1];
+    return true;
+}
+
+// v58 (cop tracker): where a point lies on the estimated race line: route distance (scaled to the race distance rd) and
+// the race direction there. Only points within 40 m sideways / 10 m in height count; with hint >= 0 (a route distance
+// close to the answer) the candidate nearest the hint along the route wins, so roads the route uses twice are told
+// apart. Takes the lock.
+bool LineLocate(float x, float y, float z, float rd, float hint, float& s, float& tx, float& tz) {
+    RouteLock lk;
+    LONG key = RouteKey(g_launchedEvent);
+    if (key < 0) return false;
+    RouteUse(key);
+    if (g_estN < 3 || rd <= 0 || !(g_estTotal > 100.f)) return false;
+    float k = rd / g_estTotal;
+    int best = -1;
+    float bestScore = 1e30f;
+    for (int i = 0; i < g_estN; ++i) {
+        float dx = g_est[i].x - x, dz = g_est[i].z - z, d2 = dx * dx + dz * dz;
+        if (d2 > 40.f * 40.f || coll::Absf(g_est[i].y - y) > 10.f) continue;
+        float sc = hint >= 0 ? coll::Absf(g_est[i].s * k - hint) : d2;
+        if (sc < bestScore) { bestScore = sc; best = i; }
+    }
+    if (best < 0) return false;
+    int i0 = best > 0 ? best - 1 : best, i1 = best + 1 < g_estN ? best + 1 : best;
+    float ax = g_est[i0].x, az = g_est[i0].z, ex = g_est[i1].x - ax, ez = g_est[i1].z - az, el = ex * ex + ez * ez;
+    if (!(el > 1.f)) return false;
+    float u = ((x - ax) * ex + (z - az) * ez) / el;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    s = (g_est[i0].s + (g_est[i1].s - g_est[i0].s) * u) * k;
+    float el1 = coll::Sqrtf(el);
+    tx = ex / el1;
+    tz = ez / el1;
     return true;
 }
 
@@ -718,6 +766,7 @@ int VecHook(lua_State* L, bool dir, lua_CFunction orig) {
         if (dir) v[2] = 1;
     }
     if (!dir) Log("parked cops: %6.1f s  cop %d spawns at (%.1f, %.1f, %.1f)", saferesp::Secs(), sl.comp, v[0], v[1], v[2]);
+    if (!dir) saferesp::NoteSrc(sl.comp, "parked spawn", v[0], v[2]);
     return PushVec(L, v[0], v[1], v[2]);
 }
 int Hook_Pos(lua_State* L) { return VecHook(L, false, g_bPos.original); }
