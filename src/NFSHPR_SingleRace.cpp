@@ -157,6 +157,15 @@
 //
 // v57: leftovers removed - the pre-v52 start-slot tables and the diagnostic logging of v43-v56 investigations.
 //
+// v58: wrong-way cops (claude/hpr-wrong-way-cops.md). a) The cop respawn behind the player no longer takes its point and
+//      direction from a seam of the learned race line (bins recorded with different lag; the line jumps back 100-330 m
+//      there and the direction across it points backwards): a learned point counts only with both neighbour steps under
+//      45 m and its direction agreeing with the estimated line, else the estimated line is used. b) Cop tracker (ini
+//      [Log] CopTracker, default 1): logs the game's own moves of far cops (where they land relative to the player on
+//      the race line, transform rows vs the race direction, and how they drive 1.5 s later), cops ahead of the player
+//      driving at him (ONCOMING, with the last placement the helper knows of), and once per event the player's
+//      transform rows vs his direction of travel (to learn which row is forward).
+//
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
 
@@ -1357,7 +1366,9 @@ const char kDefaultIni[] =
     "\r\n"
     "[Log]\r\n"
     "; 1 = write NFSHPR_SingleRace.log next to the asi, 0 = no log. Read at game start.\r\n"
-    "Enabled=1\r\n";
+    "Enabled=1\r\n"
+    "; 1 = log the game's moves of far cops and cops driving at you in Hot Pursuit (cops: ... lines).\r\n"
+    "CopTracker=1\r\n";
 
 CRITICAL_SECTION g_condLock;
 Conditions g_cond = {kModeRace, kNoon, kDry, kWeaponsClassic, {2, 2, 1, 1, 2, 2, 2, 1}, VK_F5, 0, kMedium,
@@ -3445,7 +3456,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 57 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 58 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;

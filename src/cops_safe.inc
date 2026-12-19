@@ -50,6 +50,7 @@ float Dtf(uintptr_t W, int c);
 bool CompActive(uintptr_t W, int c);
 bool CopDown(uintptr_t W, int c);
 bool RouteAt(float s, float rd, float p[3], float t[2]);
+bool LineLocate(float x, float y, float z, float rd, float hint, float& s, float& tx, float& tz);  // v58
 void RouteTick();
 }
 
@@ -301,14 +302,27 @@ bool Finite(float v) { return v == v && v < 1e30f && v > -1e30f; }
 
 bool g_respawnBehind = true;  // v56: [HotPursuit] CopRespawnPosition=Behind|Ahead
 
+// v58: the last placement of each cop the helper knows of (for the tracker's ONCOMING line)
+struct Src { const char* what; DWORD t; float x, z; };
+Src g_src[8];
+bool g_trackOn = true;      // [Log] CopTracker
+bool g_calLogged;           // the player's matrix rows against his movement, once per event
+void NoteSrc(int c, const char* what, float x, float z) {
+    if (c < 0 || c >= 8) return;
+    g_src[c].what = what; g_src[c].t = GetTickCount(); g_src[c].x = x; g_src[c].z = z;
+}
+
+
 }  // namespace saferesp
 
 // The respawn placement's teleport call (0x24A84E). Returns 1 = placed, 0 = refused (the game asks again).
 uint8_t SafeRespawnPlace(uintptr_t sys, int comp, float* pos, float* dir, float speed, uint8_t b, int c) {
     using namespace saferesp;
     Fn_Teleport tp = (Fn_Teleport)(g_base + kRvaTeleport);
+    const char* srcWhat = "wreck respawn at the game's spot";
     auto place = [&]() -> uint8_t {
         tp(sys, comp, pos, dir, speed, b, c);
+        NoteSrc(comp, srcWhat, pos[0], pos[2]);  // v58
         if (comp >= 0 && comp < 8) g_wait[comp].first = 0, g_wait[comp].tries = 0;
         return 1;
     };
@@ -348,6 +362,7 @@ uint8_t SafeRespawnPlace(uintptr_t sys, int comp, float* pos, float* dir, float 
                     if (!SpotClear(bx, q[1], bz, t[0], t[1], gy, why, sizeof why)) continue;
                     pos[0] = bx; pos[1] = gy + 0.5f; pos[2] = bz;
                     dir[0] = t[0]; dir[1] = 0.f; dir[2] = t[1];
+                    srcWhat = "wreck respawn behind the player";
                     Log("cops: cop %d respawns %.0f m behind the player on the race line at (%.0f, %.0f, %.0f)%s", comp, back,
                         pos[0], pos[1], pos[2], g_wait[comp].first ? " (after waiting)" : "");
                     return place();
@@ -422,6 +437,11 @@ struct Watch {
     bool gaveUpLogged;
     bool placed;            // re-placed by the watchdog at (px, pz) facing (phx, phz)
     float px, pz, phx, phz;
+    // v58 cop tracker: last sample, moves by the game, oncoming cops
+    float x, y, z;
+    bool have;
+    DWORD lastJumpLog, follUntil, lastOncoming;
+    float fx, fz;
 };
 Watch g_watch[8];
 float g_plx, g_ply, g_plz, g_phx, g_phz = 1;  // player position sample / heading (unit, xz)
@@ -431,8 +451,8 @@ DWORD g_plt;
 int g_wdEvent = -1;
 DWORD g_eventT0;
 
-// Position of vehicle veh (as GetVehiclePosition).
-bool VehiclePos(int veh, float* out) {
+// The transform (4 rows of 4 floats; the position is row 3) of vehicle veh (as GetVehiclePosition).
+bool VehicleXf(int veh, float* out16) {
     if (!g_vehOk || veh < 0 || veh >= 256) return false;
     uintptr_t G = 0, M = 0, ent = 0, vt = 0, fn = 0;
     int32_t baseIdx = 0;
@@ -442,10 +462,25 @@ bool VehiclePos(int veh, float* out) {
         !SafeRead(ent, &vt, 8) || !vt || !SafeRead(vt + 0x20, &fn, 8) || fn < g_base || fn >= g_base + 0x1C000000)
         return false;
     const float* m = ((Fn_Transform)fn)(ent);
-    float p[4];
-    if (!m || !SafeRead((uintptr_t)m + 0x30, p, 16) || !Finite(p[0]) || !Finite(p[1]) || !Finite(p[2])) return false;
-    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+    if (!m || !SafeRead((uintptr_t)m, out16, 64) || !Finite(out16[12]) || !Finite(out16[13]) || !Finite(out16[14])) return false;
     return true;
+}
+bool VehiclePos(int veh, float* out) {
+    float m[16];
+    if (!VehicleXf(veh, m)) return false;
+    out[0] = m[12]; out[1] = m[13]; out[2] = m[14];
+    return true;
+}
+// v58: how the transform's first three rows line up with a horizontal direction (dx, dz): cos per row (0 if a row is
+// vertical). Logged until the forward row is known for certain.
+void RowsVs(int veh, float dx, float dz, float r[3]) {
+    float m[16];
+    r[0] = r[1] = r[2] = 0;
+    if (!VehicleXf(veh, m)) return;
+    for (int k = 0; k < 3; ++k) {
+        float ax = m[4 * k], az = m[4 * k + 2], L = coll::Sqrtf(ax * ax + az * az);
+        if (L > 0.2f) r[k] = (ax * dx + az * dz) / L;
+    }
 }
 
 struct Comp { bool ok, cop; int veh; float x, y, z; };
@@ -491,6 +526,76 @@ void Heading(float x, float y, float z, float& hx, float& hz) {
     }
 }
 
+// v58 cop tracker (the wrong-way cop investigation, claude/hpr-wrong-way-cops.md), 4 times a second per cop:
+//  - a cop that moves more than 60 m between two samples (the game's own move of far cars; the helper's placements
+//    reset the sample) is logged with where it landed on the race line relative to the player and how its transform
+//    rows line up with the race direction; 1.5 s later the distance and direction it has driven since;
+//  - a cop ahead of the player within 700 m driving against the race faster than 30 km/h is logged as ONCOMING (once
+//    per cop per 15 s) with the last placement the helper knows of.
+// Positions on the race line come from the estimated line (no seams). Off with [Log] CopTracker=0.
+void Track(Watch& w, uintptr_t world, int comp, int player, const Comp& c, const Comp& P, float dp, DWORD now) {
+    bool jumped = false, haveV = false;
+    float jd = 0, vx = 0, vz = 0;
+    if (w.have) {
+        float dx = c.x - w.x, dy = c.y - w.y, dz = c.z - w.z;
+        jd = coll::Sqrtf(dx * dx + dy * dy + dz * dz);
+        jumped = jd > 60.f;
+        if (!jumped) { vx = dx; vz = dz; haveV = true; }
+    }
+    float ox = w.x, oz = w.z;
+    bool hadPrev = w.have;
+    w.x = c.x; w.y = c.y; w.z = c.z;
+    w.have = true;
+    if (!g_started || Secs() < 20.f || dp > 1500.f) { if (jumped) w.follUntil = 0; return; }
+    float rd = parked::RaceDistance(world);
+    if (!(rd > 0)) return;
+    float pd = parked::Dtf(world, player), hint = pd >= 0 ? rd - pd : -1.f;
+    float ps = 0, ptx = 0, ptz = 1, cs = 0, ctx = 0, ctz = 1;
+    bool pok = parked::LineLocate(P.x, P.y, P.z, rd, hint, ps, ptx, ptz);
+    bool cok = parked::LineLocate(c.x, c.y, c.z, rd, pok ? ps : hint, cs, ctx, ctz);
+    char where[64];
+    if (pok && cok) _snprintf(where, sizeof where, "%.0f m %s the player on the race line", coll::Absf(cs - ps), cs >= ps ? "AHEAD of" : "behind");
+    else _snprintf(where, sizeof where, "off the race line (%s)", cok ? "player off it" : "cop off it");
+    where[sizeof where - 1] = 0;
+    if (jumped) {
+        if (now - w.lastJumpLog > 3000) {
+            w.lastJumpLog = now;
+            float r[3] = {0, 0, 0};
+            if (cok) RowsVs(c.veh, ctx, ctz, r);
+            Log("cops: %6.1f s  cop %d moved %.0f m by the game (from (%.0f, %.0f) to (%.1f, %.1f, %.1f)): %s, %.0f m from him; "
+                "rows vs race %.2f %.2f %.2f", Secs(), comp, jd, hadPrev ? ox : 0.f, hadPrev ? oz : 0.f, c.x, c.y, c.z, where, dp,
+                r[0], r[1], r[2]);
+            w.follUntil = now + 1500;
+            w.fx = c.x; w.fz = c.z;
+        }
+        NoteSrc(comp, "moved by the game", c.x, c.z);
+        return;
+    }
+    if (w.follUntil && (int)(now - w.follUntil) >= 0) {
+        w.follUntil = 0;
+        float dx = c.x - w.fx, dz = c.z - w.fz, L = coll::Sqrtf(dx * dx + dz * dz);
+        float cosr = cok && L > 1.f ? (dx * ctx + dz * ctz) / L : 0.f;
+        Log("cops: %6.1f s  cop %d 1.5 s after the move: drove %.0f m, %s (cos %.2f); now %s, %.0f m from him", Secs(), comp, L,
+            L < 3.f ? "standing" : cosr > 0.5f ? "WITH the race" : cosr < -0.5f ? "AGAINST the race" : "across the race", cosr,
+            where, dp);
+    }
+    if (haveV && pok && cok && cs - ps > 20.f && dp < 700.f && now - w.lastOncoming > 15000) {
+        float L = coll::Sqrtf(vx * vx + vz * vz);
+        if (L > 2.1f && (vx * ctx + vz * ctz) / L < -0.7f) {  // over 30 km/h (4 samples a second), against the race
+            w.lastOncoming = now;
+            const Src& sr = g_src[comp];
+            char last[128];
+            if (sr.what) _snprintf(last, sizeof last, "%s %.1f s ago at (%.0f, %.0f)", sr.what, (now - sr.t) / 1000.f, sr.x, sr.z);
+            else _snprintf(last, sizeof last, "none this event (its start position)");
+            last[sizeof last - 1] = 0;
+            float r[3];
+            RowsVs(c.veh, ctx, ctz, r);
+            Log("cops: %6.1f s  cop %d ONCOMING: %s, %.0f m from him, driving against the race at %.0f km/h; rows vs race %.2f "
+                "%.2f %.2f; last placement: %s", Secs(), comp, where, dp, L * 14.4f, r[0], r[1], r[2], last);
+        }
+    }
+}
+
 void Watchdog(uintptr_t self) {
     int comp = -1;
     uintptr_t world = 0;
@@ -500,6 +605,7 @@ void Watchdog(uintptr_t self) {
         g_wdEvent = E.number;
         memset(g_watch, 0, sizeof g_watch);
         g_plHave = g_pl0Have = g_started = false;
+        g_calLogged = false;
     }
     int player = -1;
     if (!SafeRead(world + kOffPlayer, &player, 4) || player < 0 || player >= 8 || player == comp) return;
@@ -509,6 +615,13 @@ void Watchdog(uintptr_t self) {
             if (g_plHave) {
                 float dx = P.x - g_plx, dz = P.z - g_plz, L = coll::Sqrtf(dx * dx + dz * dz);
                 if (L > 2.f && L < 60.f) { g_phx = dx / L; g_phz = dz / L; }
+                if (g_trackOn && !g_calLogged && g_started && L > 8.f && L < 60.f) {  // v58: which row is forward
+                    float r[3];
+                    RowsVs(P.veh, g_phx, g_phz, r);
+                    g_calLogged = true;
+                    Log("cops: tracker: the player's transform rows vs his direction of travel (%.0f km/h): %.2f %.2f %.2f "
+                        "(the row near 1.00 is forward)", L * 14.4f, r[0], r[1], r[2]);
+                }
             }
             if (!g_pl0Have) { g_pl0x = P.x; g_pl0z = P.z; g_pl0Have = true; }
             else if (!g_started) {
@@ -529,8 +642,14 @@ void Watchdog(uintptr_t self) {
     SafeRead(self + 0xF1, &busted, 1);
     if (SafeRead(world + kOffRespawnFlags, &flags, 8) && flags) SafeRead(flags + kOffPendingFlags + comp, &pend, 1);
     Comp c;
-    if (wrecked || busted || (pend & 4) || !ReadComp(world, comp, c) || !c.cop || !ReadComp(world, player, P)) return;
+    if (wrecked || busted || (pend & 4) || !ReadComp(world, comp, c) || !c.cop || !ReadComp(world, player, P)) {
+        w.have = false;
+        w.follUntil = 0;
+        return;
+    }
     float dpx = c.x - P.x, dpy = c.y - P.y, dpz = c.z - P.z, dp = coll::Sqrtf(dpx * dpx + dpy * dpy + dpz * dpz);
+    if (g_trackOn) Track(w, world, comp, player, c, P, dp, now);
+    if (!(g_watchdog && g_indexOk)) return;
     if (!g_started) { w.stillSince = now; w.sx = c.x; w.sy = c.y; w.sz = c.z; return; }
     float mx = c.x - w.sx, my = c.y - w.sy, mz = c.z - w.sz;
     if (coll::Sqrtf(mx * mx + my * my + mz * mz) > 2.f) {
@@ -567,6 +686,8 @@ void Watchdog(uintptr_t self) {
                 dp, why, a, s, pos[0], pos[1], pos[2]);
             ((Fn_Teleport)(g_base + kRvaTeleport))(world + kOffTeleportSys, comp, pos, dir, 0.f, 0, 0);
             ++w.fixes;
+            NoteSrc(comp, "stuck-cop fix", x, z);
+            w.have = false;
             w.placed = true;
             w.px = x; w.pz = z; w.phx = hx; w.phz = hz;
             w.cooldownUntil = now + 10000;
@@ -587,13 +708,13 @@ void Watchdog(uintptr_t self) {
 uint64_t Hook_CopUpdateA(uintptr_t self) {
     uint64_t r = saferesp::g_origUpdate[0](self);
     parked::RouteTick();
-    if (saferesp::g_on && saferesp::g_watchdog && saferesp::g_indexOk) saferesp::Watchdog(self);
+    if (saferesp::g_on && ((saferesp::g_watchdog && saferesp::g_indexOk) || saferesp::g_trackOn)) saferesp::Watchdog(self);
     return r;
 }
 uint64_t Hook_CopUpdateB(uintptr_t self) {
     uint64_t r = saferesp::g_origUpdate[1](self);
     parked::RouteTick();
-    if (saferesp::g_on && saferesp::g_watchdog && saferesp::g_indexOk) saferesp::Watchdog(self);
+    if (saferesp::g_on && ((saferesp::g_watchdog && saferesp::g_indexOk) || saferesp::g_trackOn)) saferesp::Watchdog(self);
     return r;
 }
 
@@ -606,6 +727,8 @@ void SafeRespawnEventStart(bool hpSingleRace) {
     int wait = (int)GetPrivateProfileIntW(L"HotPursuit", L"SafeCopRespawnMaxWait", 20, g_iniPath);
     g_maxWaitMs = (DWORD)(wait < 0 ? 0 : wait > 600 ? 600 : wait) * 1000;
     g_watchdog = GetPrivateProfileIntW(L"HotPursuit", L"StuckCopWatchdog", 1, g_iniPath) != 0;
+    g_trackOn = GetPrivateProfileIntW(L"Log", L"CopTracker", 1, g_iniPath) != 0;  // v58
+    memset(g_src, 0, sizeof g_src);
     {
         wchar_t v[32];
         GetPrivateProfileStringW(L"HotPursuit", L"CopRespawnPosition", L"Behind", v, 32, g_iniPath);
@@ -627,6 +750,8 @@ void SafeRespawnEventStart(bool hpSingleRace) {
                                           : !g_wdHooked ? "not available (cop update not hooked)"
                                           : !g_vehOk ? "not available (vehicle positions not readable)"
                                                      : "on ([HotPursuit] StuckCopWatchdog=0 turns it off)");
+    if (g_on && g_trackOn)
+        Log("cops: tracker on (moves by the game, cops driving at the player; [Log] CopTracker=0 turns it off)");
 }
 
 bool PatchPtr(uintptr_t at, uintptr_t value) {
