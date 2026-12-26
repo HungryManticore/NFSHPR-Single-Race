@@ -2,6 +2,7 @@
 #pragma once
 #include <windows.h>
 #include <stdint.h>
+#include "SR_Grid.h"
 
 // Time of day presets (start hours as in NFSHPR Event Randomizer's preset buttons) and weather.
 enum TimeOfDay { kDawn, kMorning, kNoon, kAfternoon, kSunset, kNight, kTimeCount };
@@ -35,6 +36,8 @@ struct Conditions {
     int weaponLevel;      // v37, ini [Weapons] Level: kWeaponLevelMin..kWeaponLevelMax, for every weapon of every competitor
     int traffic;          // v46, ini [Traffic] Density: kTrafficEventDefault (key empty) or a level kTrafficLevelMin..kTrafficLevelMax
     int hpParked;         // v56, ini [HotPursuit] ParkedCops: cops that wait parked along the route, 0..hpCops
+    int grid;             // v62, ini [Event] Grid: GridMode
+    GridCar gridCars[kGridSideCount][kGridSlots];  // v62, ini [CustomRacers] / [CustomCops]; used up to the AI count
 };
 // Traffic density (v46; v47: levels 0-5): level n = n * 100 %. Above 500 % the game drops and re-adds traffic cars
 // in view (seen at 999 %); 1000 % crashed it at launch.
@@ -56,6 +59,7 @@ const int kCopRacersMin = 1, kCopRacersMax = 7, kDefaultCopRacers = 7;
 
 extern const char* const kEventModeNames[kEventModeCount];   // "Race", "HotPursuit", "CopHotPursuit" (ini values)
 extern const char* const kEventModeLabels[kEventModeCount];  // "Race", "Hot Pursuit (Racer)", "Hot Pursuit (Cop)" (menu text)
+extern const char* const kGridModeNames[kGridModeCount];     // "Random", "Custom" (ini values and menu text)
 extern const char* const kTimeNames[kTimeCount];      // "Dawn", ... (ini values)
 extern const char* const kWeatherNames[kWeatherCount];  // "Dry", "Wet", "Rain", "Storm", "Storm+Rain" (ini values)
 extern const char* const kWeatherLabels[kWeatherCount]; // "Dry", "Wet roads", "Rain", "Storm", "Storm + Rain" (menu text)

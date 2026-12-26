@@ -166,6 +166,14 @@
 //      driving at him (ONCOMING, with the last placement the helper knows of), and once per event the player's
 //      transform rows vs his direction of travel (to learn which row is forward).
 //
+// v64 (2026-12-26): ini [Opponents] Exclude removed.
+// v63 (2026-12-26): the Grid tab's cars and paints / wraps are drop-down lists (X on the controller, Space; cars in
+//   alphabetical order). Fix: AI racers' premade wraps were skipped - the scripts pass 0, not nil, for the AI.
+// v62 (2026-12-25, claude/single-race-custom-grid-feasibility.md): custom grid. "Grid" in Race Settings (ini [Event]
+//   Grid=Random|Custom) and a Grid tab: with Custom, the AI racers and cops drive the cars, paints and premade wraps of
+//   ini [CustomRacers] / [CustomCops] (SR_Grid.h: names or ids), any class mixed. An empty field = a random car of the
+//   player's class. Cars go into the event record like the random picks (PickOpponentsAtStart), paints through
+//   GetOpponentColourId, wraps through SpawnVehicle's argument 11, which the scripts fill in for the player only.
 // v61 (2026-12-19): racer Hot Pursuit cop defaults tuned from tester feedback (balancing.inc kTunedCops):
 //   Cops.AggressionDelay, Unknown_4efc142b, Unknown_ce85c0ee and Unknown_60f63364 per difficulty instead of the career
 //   records' values. Keys still at the old values are updated once ([Updates] CopTuning61=1).
@@ -225,6 +233,7 @@ int Hook_GetOpponentToughness(lua_State* L);
 int Hook_ResolveStringBinding(lua_State* L);
 int Hook_GetOpponentColourId(lua_State* L);
 int Hook_StreamWorld(lua_State* L);
+int Hook_SpawnVehicle(lua_State* L);
 
 Binding g_bindings[] = {
     {"SendCommandLink", 0x130170, 0x12D56E, Hook_SendCommandLink, nullptr},
@@ -248,6 +257,11 @@ const int kResolveStringSlot = 36;
 // AI racer paint colours: GetOpponentColourId, trampoline slot 37.
 Binding g_opponentColour = {"GetOpponentColourId", 0x28E750, 0x28DA18, Hook_GetOpponentColourId, nullptr};
 const int kOpponentColourSlot = 37;
+// Custom grid wraps (v62): SpawnVehicle(competitor, vehicle, x, y, z, bool, dx, dy, dz, colour, premade wrap, material,
+// speed, custom colour), a plain function (inline hook, trampoline slots 64-65, stub 66). Optional.
+Binding g_spawnVehicle = {"SpawnVehicle", 0x295AE0, 0x295168, Hook_SpawnVehicle, nullptr};
+const uint8_t kSpawnVehiclePrologue[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10};
+const int kSpawnVehicleSlot = 64;
 // Intro streaming (v43): HasFinishedStreamingWorld hooked; HasFinishedStreamingCameraWorld only called. Their
 // registration sites are found at start-up (FindRegistration). v43b: unlike the other natives these two are plain
 // functions, not jmp thunks into the protector's pool (natives.txt: no pool index), so the hook is an inline hook
@@ -257,7 +271,7 @@ const int kOpponentColourSlot = 37;
 // 16-19 weapon set loader, 20-23 competitor info update, 24-35 loading screen (3 inline hooks), 36 ResolveStringBinding,
 // 37 GetOpponentColourId, 40-43 language load, 44-47 location getter (trampoline + jmp), 48-51 location getter stub,
 // 56-58 intro streaming, 38 IsRaceBalancingManagerReady (v53), 52 respawn placement call (v55), 60-63 trigger natives
-// (v56). Free: 39, 53-55, 59, 64+.
+// (v56), 64-66 SpawnVehicle (v62). Free: 39, 53-55, 59, 67+.
 Binding g_streamWorld = {"HasFinishedStreamingWorld", 0x296630, 0, Hook_StreamWorld, nullptr};
 Binding g_streamCameraWorld = {"HasFinishedStreamingCameraWorld", 0x296740, 0, nullptr, nullptr};
 const int kStreamWorldSlot = 56;
@@ -1275,8 +1289,6 @@ int Hook_CutsceneDir(lua_State* L) {
 
 struct OpponentSettings {
     int racers, cops, matchClass, avoidDuplicates, avoidPlayerModel, racerColours;
-    uint32_t exclude[64];
-    int excludeCount;
 };
 OpponentSettings S;
 // v45: ini [Traffic] Density, percent (100 = normal traffic), or -1 = the event's own value (key empty / missing)
@@ -1301,8 +1313,6 @@ const char kDefaultIni[] =
     "AvoidPlayerModel=0\r\n"
     "; 1 = AI racers get a random paint colour of their car (cops keep their liveries)\r\n"
     "RandomizeRacerColours=1\r\n"
-    "; vehicle ids never to pick, comma separated (ids are in the log)\r\n"
-    "Exclude=\r\n"
     "\r\n"
     "[Event]\r\n"
     "; Single Race events. Set in the overlay on the event picker (F5, or the RACE SETTINGS prompt on the picker).\r\n"
@@ -1311,6 +1321,8 @@ const char kDefaultIni[] =
     "; Difficulty: Easy, Medium, Hard (AI balancing and car toughness from early / mid / late career events; every\r\n"
     "; value of each is in the [Difficulty.*] sections at the end, added at the first start)\r\n"
     "Difficulty=Medium\r\n"
+    "; Grid: Random (cars of your class) or Custom (the cars in [CustomRacers] and [CustomCops])\r\n"
+    "Grid=Random\r\n"
     "\r\n"
     "[Race]\r\n"
     "; Single Race Races: AI racers, 1-7. Set in the overlay.\r\n"
@@ -1387,6 +1399,19 @@ const char kDefaultIni[] =
     "; 1 = log the game's moves of far cops and cops driving at you in Hot Pursuit (cops: ... lines).\r\n"
     "CopTracker=1\r\n";
 
+// v62: appended to an ini that has no [CustomRacers] (a new one too), so the comments come with it.
+const char kGridIni[] =
+    "\r\n; ---- Custom grid (helper v62), used when [Event] Grid=Custom. Set in Race Settings, tab Grid, or here.\r\n"
+    "; Each field: car, paint or wrap - names as in the menu, or ids. Wraps: Wrap 1 to Wrap 4 (racers only).\r\n"
+    ";   Racer1=Porsche Boxster Spyder, Guards Red\r\n"
+    ";   Racer2=Porsche Boxster Spyder, Wrap 2\r\n"
+    "; Cars of any class can be mixed. Empty = a random car of your class. Only as many fields as the event has AI\r\n"
+    "; racers / cops are used.\r\n"
+    "[CustomRacers]\r\n"
+    "Racer1=\r\nRacer2=\r\nRacer3=\r\nRacer4=\r\nRacer5=\r\nRacer6=\r\nRacer7=\r\n"
+    "[CustomCops]\r\n"
+    "Cop1=\r\nCop2=\r\nCop3=\r\nCop4=\r\nCop5=\r\nCop6=\r\nCop7=\r\n";
+
 CRITICAL_SECTION g_condLock;
 Conditions g_cond = {kModeRace, kNoon, kDry, kWeaponsClassic, {2, 2, 1, 1, 2, 2, 2, 1}, VK_F5, 0, kMedium,
                      kDefaultRaceRacers, kDefaultHpRacers, kDefaultHpCops, kDefaultCopRacers, 1, kDefaultWeaponLevel,
@@ -1426,6 +1451,49 @@ LONG ReadTrafficDensity(bool log) {
         n = kTrafficDensityMax;
     }
     return n;
+}
+
+const wchar_t* const kGridSections[kGridSideCount] = {L"CustomRacers", L"CustomCops"};
+void GridKey(int side, int slot, wchar_t* key) { _snwprintf(key, 16, side == kGridCops ? L"Cop%d" : L"Racer%d", slot + 1); }
+
+// v62: [Event] Grid and the custom cars. log = name the fields that couldn't be read (at an event start with Custom).
+void LoadGrid(Conditions* c, bool log) {
+    wchar_t t[160];
+    if (!GetPrivateProfileStringW(L"Event", L"Grid", L"", t, 64, g_iniPath))
+        WritePrivateProfileStringW(L"Event", L"Grid", L"Random", g_iniPath);  // an older ini
+    GetPrivateProfileStringW(L"Event", L"Grid", L"Random", t, 64, g_iniPath);
+    c->grid = NameIndex(t, kGridModeNames, kGridModeCount, kGridRandom);
+    if (GetPrivateProfileStringW(L"CustomRacers", L"Racer1", L"\x01", t, 160, g_iniPath) == 1 && t[0] == 1 &&
+        GetPrivateProfileStringW(L"CustomCops", L"Cop1", L"\x01", t, 160, g_iniPath) == 1 && t[0] == 1) {
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, g_iniPath);  // flush before writing past the ini functions
+        HANDLE f = CreateFileW(g_iniPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            unsigned char bom[2] = {};
+            DWORD n = 0;
+            ReadFile(f, bom, 2, &n, nullptr);
+            if (!(n == 2 && bom[0] == 0xFF && bom[1] == 0xFE)) {  // not a UTF-16 ini (there the keys come when saved)
+                SetFilePointer(f, 0, nullptr, FILE_END);
+                WriteFile(f, kGridIni, sizeof(kGridIni) - 1, &n, nullptr);
+                Log("custom grid: [CustomRacers] and [CustomCops] added to the ini");
+            }
+            CloseHandle(f);
+        }
+    }
+    for (int side = 0; side < kGridSideCount; ++side)
+        for (int k = 0; k < kGridSlots; ++k) {
+            wchar_t key[16];
+            char a[160];
+            GridKey(side, k, key);
+            GetPrivateProfileStringW(kGridSections[side], key, L"", t, 160, g_iniPath);
+            if (!WideCharToMultiByte(CP_UTF8, 0, t, -1, a, sizeof(a), nullptr, nullptr)) a[0] = 0;
+            GridCar& g = c->gridCars[side][k];
+            if (!Grid_Parse(side, a, &g) && log && c->grid == kGridCustom) {
+                char used[96];
+                Grid_Format(g, used, sizeof(used));
+                Log("custom grid: ini [%ls] %ls=%s not recognised - %s is used", kGridSections[side], key, a,
+                    used[0] ? used : "a random car");
+            }
+        }
 }
 
 void LoadConditions() {
@@ -1519,6 +1587,7 @@ void LoadConditions() {
     if (!GetPrivateProfileStringW(L"CopHotPursuit", L"Racers", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"CopHotPursuit", L"Racers", L"7", g_iniPath);
     c.copRacers = clamp(IniInt(L"CopHotPursuit", L"Racers", kDefaultCopRacers), kCopRacersMin, kCopRacersMax);
+    LoadGrid(&c, true);  // v62
     EnterCriticalSection(&g_condLock);
     g_cond = c;
     LeaveCriticalSection(&g_condLock);
@@ -1546,18 +1615,6 @@ void LoadSettings() {
     if (!GetPrivateProfileStringW(L"Opponents", L"RandomizeRacerColours", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"Opponents", L"RandomizeRacerColours", L"1", g_iniPath);  // an older ini
     s.racerColours = IniInt(L"Opponents", L"RandomizeRacerColours", 1);
-    GetPrivateProfileStringW(L"Opponents", L"Exclude", L"", t, 512, g_iniPath);
-    uint32_t v = 0;
-    bool have = false;
-    for (const wchar_t* p = t;; ++p) {
-        if (*p >= L'0' && *p <= L'9') { v = v * 10 + (uint32_t)(*p - L'0'); have = true; }
-        else {
-            if (have && s.excludeCount < 64) s.exclude[s.excludeCount++] = v;
-            v = 0;
-            have = false;
-            if (!*p) break;
-        }
-    }
     S = s;
     // v45: traffic density
     InterlockedExchange(&g_trafficDensity, ReadTrafficDensity(true));
@@ -1594,13 +1651,7 @@ const char* ClassName(const Vehicle* v) {
 }
 const char* VName(const Vehicle* v) { return v ? v->name : "unknown"; }
 
-bool Excluded(uint32_t id) {
-    for (int i = 0; i < S.excludeCount; ++i)
-        if (S.exclude[i] == id) return true;
-    return false;
-}
-
-struct Slot { int competitor; uint32_t original, chosen, colour; };  // colour 0 = not chosen yet
+struct Slot { int competitor; uint32_t original, chosen, colour; int pre; };  // colour 0 = not chosen yet; pre: index into E.pre, -1 = none
 struct EventState {
     int number;
     bool singleRace;  // a Single Race event: opponents are randomized
@@ -1610,8 +1661,11 @@ struct EventState {
     bool playerKnown;
     // v39: opponents picked at the event start and written into the event record (see PickOpponentsAtStart)
     bool prePicked;
-    struct Pre { uintptr_t data; uint32_t original, chosen; } pre[16];
+    // v62: side (GridSide) and list index of the entry; grid = the custom car (car 0 = random)
+    struct Pre { uintptr_t data; uint32_t original, chosen; int side, index; GridCar grid; } pre[16];
     int preCount;
+    uint32_t reserved[16];  // v62: the custom cars of this event, for the random picks' duplicate check
+    int reservedCount;
 };
 EventState E;
 int CurrentEventNumber() { return E.number; }
@@ -1649,22 +1703,25 @@ bool UsedThisEvent(uint32_t id) {
         if (E.slots[i].chosen == id) return true;
     for (int i = 0; i < E.preCount; ++i)
         if (E.pre[i].chosen == id) return true;
+    for (int i = 0; i < E.reservedCount; ++i)
+        if (E.reserved[i] == id) return true;
     return false;
 }
 
-uint32_t PickReplacement(uint32_t original) {
+// playerClass (v62, an empty custom grid field): a car of the player's class whatever [Opponents] says.
+uint32_t PickReplacement(uint32_t original, bool playerClass = false) {
     const Vehicle* o = FindVehicle(original);
     if (!o) return original;  // traffic / unknown vehicle: leave it
-    if (o->side == 2 && !S.racers) return original;
-    if (o->side == 3 && !S.cops) return original;
+    if (o->side == 2 && !S.racers && !playerClass) return original;
+    if (o->side == 3 && !S.cops && !playerClass) return original;
     const Vehicle* p = E.playerKnown ? FindVehicle(E.playerId) : nullptr;
-    int tier = (S.matchClass && p) ? p->tier : o->tier;
+    int tier = ((S.matchClass || playerClass) && p) ? p->tier : o->tier;
     const Vehicle* pool[64];
     int n = 0;
     for (int pass = 0; pass < 2 && n == 0; ++pass) {  // pass 1 allows duplicates if needed
         for (int i = 0; i < kVehicleCount && n < 64; ++i) {
             const Vehicle* v = &kVehicles[i];
-            if (v->side != o->side || v->tier != tier || Excluded(v->id)) continue;
+            if (v->side != o->side || v->tier != tier) continue;
             if (p && v->id == p->id) continue;
             if (S.avoidPlayerModel && p && lstrcmpA(v->name, p->name) == 0) continue;
             if (pass == 0 && S.avoidDuplicates && UsedThisEvent(v->id)) continue;
@@ -1702,10 +1759,13 @@ uint32_t OriginalCarOf(uintptr_t data, uint32_t current) {
 // {racer} messages, via Primitive SetAICompetitorRaceName), the per-car weapon set, ... So the randomizer now
 // picks the cars here, at the event start (StopTraffic comes before PlaceCarForCutscene and
 // SetAICompetitorRaceName), and writes them into the launched record's racer and cop lists. Entries keep their
-// bundle car when randomizing that side is off.
+// bundle car when randomizing that side is off. v62: with the custom grid, entry k gets the car of field k + 1.
 void PickOpponentsAtStart(lua_State* L) {
     E.prePicked = false;
     E.preCount = 0;
+    E.reservedCount = 0;
+    const Conditions cond = SR_GetConditions();
+    const bool custom = cond.grid == kGridCustom;
     uint32_t ev = (uint32_t)g_launchedEvent;
     uintptr_t p = ev ? FindEventRecord(ev) : 0;
     if (!p) {
@@ -1714,7 +1774,13 @@ void PickOpponentsAtStart(lua_State* L) {
     }
     LearnPlayerCarKeepStack(L);
     uintptr_t d = p + 0x30;
-    const struct { uint32_t off; const char* what; } lists[2] = {{kOffRacerList, "racer"}, {kOffCopList, "cop"}};
+    const struct { uint32_t off; const char* what; } lists[2] = {{kOffRacerList, "racer"}, {kOffCopList, "cop"}};  // in GridSide order
+    for (int l = 0; custom && l < 2; ++l) {  // the random picks avoid the custom cars of both sides
+        uint32_t count = 0;
+        if (!SafeRead(d + lists[l].off + 8, &count, 4)) continue;
+        for (uint32_t k = 0; k < count && k < (uint32_t)kGridSlots; ++k)
+            if (cond.gridCars[l][k].car) E.reserved[E.reservedCount++] = cond.gridCars[l][k].car;
+    }
     for (int l = 0; l < 2; ++l) {
         uintptr_t arr = 0;
         uint32_t count = 0, es = 0;
@@ -1731,16 +1797,39 @@ void PickOpponentsAtStart(lua_State* L) {
             uint32_t current = 0;
             if (!SafeRead(data + kOffOpponentVehicle, &current, 4)) continue;
             uint32_t original = OriginalCarOf(data, current);
-            uint32_t chosen = PickReplacement(original);
+            GridCar g = custom && k < (uint32_t)kGridSlots ? cond.gridCars[l][k] : GridCar{0, 0, 0};
+            uint32_t chosen = g.car ? g.car : PickReplacement(original, custom);
             bool ok = chosen == current || WriteMem((void*)(data + kOffOpponentVehicle), &chosen, 4);
-            E.pre[E.preCount++] = EventState::Pre{data, original, ok ? chosen : current};
+            E.pre[E.preCount++] = EventState::Pre{data, original, ok ? chosen : current, l, (int)k, ok ? g : GridCar{0, 0, 0}};
             const Vehicle* o = FindVehicle(original);
             const Vehicle* c = FindVehicle(chosen);
             Log("opponents: %s %u: %u %s [%s] -> %u %s [%s]%s", lists[l].what, k, original, VName(o), ClassName(o), chosen,
                 VName(c), ClassName(c), ok ? "" : " - WRITE FAILED");
+            if (g.car) {
+                char f[32];
+                Log("custom grid: %s %u: %s, %s", lists[l].what, k + 1, VName(c), Grid_FinishName(g, f, sizeof(f)));
+            }
         }
     }
     E.prePicked = true;
+}
+
+// v62: which E.pre entry competitor c drives. Racers are competitors 1..R in list order; a cop is list entry
+// (c - 1) % cop count (478 of 478 spawns in the 2026-12-19 log). Checked against the car; -1 = not found.
+int PreOf(int competitor, uint32_t vehicle) {
+    int count[kGridSideCount] = {};
+    for (int i = 0; i < E.preCount; ++i) ++count[E.pre[i].side];
+    if (competitor < 1) return -1;
+    int side = competitor <= count[kGridRacers] ? kGridRacers : kGridCops;
+    int index = side == kGridRacers ? competitor - 1 : count[kGridCops] ? (competitor - 1) % count[kGridCops] : -1;
+    int byCar = -1;
+    for (int i = 0; i < E.preCount; ++i) {
+        const EventState::Pre& p = E.pre[i];
+        if (p.chosen != vehicle || p.side != side) continue;
+        if (p.index == index) return i;
+        if (byCar < 0) byCar = i;
+    }
+    return byCar;
 }
 
 // ---- intro streaming (v43, see 12. in the header)
@@ -1919,11 +2008,12 @@ int Hook_StopTraffic(lua_State* L) {
     E.playerId = 0;
     E.prePicked = false;
     E.preCount = 0;
+    E.reservedCount = 0;
     E.singleRace = g_mode != kNone;
     if (E.singleRace) {
         LoadSettings();
-        Log("---- event %d loading (Single Race %s): RandomizeRacers=%d RandomizeCops=%d MatchPlayerClass=%d RandomizeRacerColours=%d", E.number,
-            ModeLabel(g_mode), S.racers, S.cops, S.matchClass, S.racerColours);
+        Log("---- event %d loading (Single Race %s): RandomizeRacers=%d RandomizeCops=%d MatchPlayerClass=%d RandomizeRacerColours=%d, grid %s", E.number,
+            ModeLabel(g_mode), S.racers, S.cops, S.matchClass, S.racerColours, kGridModeNames[SR_GetConditions().grid]);
         if (!InOnlineEvent()) PickOpponentsAtStart(L);
     }
     ArmStreamWait(E.singleRace && !InOnlineEvent());
@@ -1944,7 +2034,7 @@ int Hook_GetOpponentVehicleId(lua_State* L) {
         // the car was picked at the event start and is already in the record: only note it for the colour
         for (int i = 0; i < E.slotCount; ++i)
             if (E.slots[i].competitor == competitor && E.slots[i].chosen == original) return n;
-        if (E.slotCount < 64) E.slots[E.slotCount++] = Slot{competitor, original, original, 0};
+        if (E.slotCount < 64) E.slots[E.slotCount++] = Slot{competitor, original, original, 0, PreOf(competitor, original)};
         const Vehicle* v = FindVehicle(original);
         Log("competitor %d: %u %s [%s] (picked at the event start)", competitor, original, VName(v), ClassName(v));
         return n;
@@ -1961,7 +2051,7 @@ int Hook_GetOpponentVehicleId(lua_State* L) {
     }
     LearnPlayerCar(L);  // clears the stack
     uint32_t chosen = PickReplacement(original);
-    if (E.slotCount < 64) E.slots[E.slotCount++] = Slot{competitor, original, chosen, 0};
+    if (E.slotCount < 64) E.slots[E.slotCount++] = Slot{competitor, original, chosen, 0, -1};
     const Vehicle* o = FindVehicle(original);
     const Vehicle* c = FindVehicle(chosen);
     Log("competitor %d: %u %s [%s] -> %u %s [%s]", competitor, original, VName(o), ClassName(o), chosen, VName(c),
@@ -1996,7 +2086,7 @@ uint32_t PickColour(const PaintList* pl, int self) {
 int Hook_GetOpponentColourId(lua_State* L) {
     int competitor = (lua_gettop_(L) >= 1 && lua_type_(L, 1) == LUA_TNUMBER) ? (int)lua_tonumber_(L, 1) : -1;
     int n = g_opponentColour.original(L);
-    if (!E.singleRace || !S.racerColours || n < 1 || lua_type_(L, -1) != LUA_TNUMBER || competitor < 0) return n;
+    if (!E.singleRace || n < 1 || lua_type_(L, -1) != LUA_TNUMBER || competitor < 0) return n;
     if (InOnlineEvent()) return n;
     int self = -1;
     for (int i = E.slotCount - 1; i >= 0; --i)  // the latest car of this competitor
@@ -2004,7 +2094,21 @@ int Hook_GetOpponentColourId(lua_State* L) {
     if (self < 0) return n;
     Slot& sl = E.slots[self];
     const Vehicle* v = FindVehicle(sl.chosen);
-    if (!v || v->side != 2) return n;  // cops keep their liveries
+    if (v && sl.pre >= 0 && E.pre[sl.pre].grid.car == sl.chosen) {  // v62: the custom grid's paint
+        const GridCar& g = E.pre[sl.pre].grid;
+        // a cop car with one livery keeps the game's own handling, as with the random grid
+        if (v->side == 3 && Grid_PaintCount(g.car) < 2) return n;
+        if (!sl.colour) {
+            char f[32];
+            sl.colour = g.colour;
+            Log("competitor %d: colour %u -> %u (custom grid: %s, %s)", competitor, (uint32_t)lua_tonumber_(L, -1), sl.colour,
+                VName(v), Grid_FinishName(g, f, sizeof(f)));
+        }
+        lua_settop_(L, 0);
+        lua_pushnumber_(L, (double)sl.colour);
+        return 1;
+    }
+    if (!S.racerColours || !v || v->side != 2) return n;  // cops keep their liveries
     if (!sl.colour) {
         const PaintList* pl = FindPaints(sl.chosen);
         if (!pl || pl->count == 0) return n;
@@ -2016,6 +2120,34 @@ int Hook_GetOpponentColourId(lua_State* L) {
     lua_settop_(L, 0);
     lua_pushnumber_(L, (double)sl.colour);
     return 1;
+}
+
+// v62: SpawnVehicle. The race scripts pass a premade wrap (argument 11, 1-4) for the local player and 0 (none) for the
+// AI; an AI racer with a wrap in the custom grid gets it here. Everything else goes through unchanged.
+int Hook_SpawnVehicle(lua_State* L) {
+    const int kWrapArg = 11;
+    if (E.singleRace && E.prePicked && lua_gettop_(L) >= 10 && lua_type_(L, 1) == LUA_TNUMBER && lua_type_(L, 2) == LUA_TNUMBER &&
+        !InOnlineEvent()) {
+        int competitor = (int)lua_tonumber_(L, 1);
+        uint32_t vehicle = (uint32_t)lua_tonumber_(L, 2);
+        for (int i = E.slotCount - 1; i >= 0; --i) {
+            const Slot& sl = E.slots[i];
+            if (sl.competitor != competitor) continue;
+            const GridCar* g = sl.pre >= 0 ? &E.pre[sl.pre].grid : nullptr;
+            if (!g || g->car != vehicle || g->wrap < 1) break;
+            if (lua_gettop_(L) < kWrapArg) lua_settop_(L, kWrapArg);  // fills with nil
+            if (lua_type_(L, kWrapArg) != 0 && !(lua_type_(L, kWrapArg) == LUA_TNUMBER && lua_tonumber_(L, kWrapArg) < 1)) {
+                Log("competitor %d: the script already passes a wrap - the custom grid's isn't used", competitor);
+                break;
+            }
+            uint8_t* t = Base(L) + (size_t)(kWrapArg - 1) * 16;
+            *(double*)t = (double)g->wrap;
+            *(int*)(t + 8) = LUA_TNUMBER;
+            Log("competitor %d: spawning %s with premade wrap %d", competitor, Grid_CarName(vehicle), g->wrap);
+            break;
+        }
+    }
+    return g_spawnVehicle.original(L);
 }
 
 // ====================================================================== time of day and weather
@@ -3329,6 +3461,10 @@ DWORD WINAPI Worker(LPVOID) {
         }
     if (!CheckBinding(g_opponentColour) || !Install(g_opponentColour, kOpponentColourSlot))
         Log("GetOpponentColourId not hooked - AI racers keep the event's colours");
+    if (!CheckRegistration(g_spawnVehicle.name, g_spawnVehicle.fnRva, g_spawnVehicle.regRva, false) ||
+        !InstallInline("custom grid: SpawnVehicle", g_spawnVehicle.fnRva, kSpawnVehiclePrologue, sizeof(kSpawnVehiclePrologue), 7,
+                       kSpawnVehicleSlot, kSpawnVehicleSlot + 2, (void*)Hook_SpawnVehicle, (void**)&g_spawnVehicle.original))
+        Log("custom grid: SpawnVehicle not hooked - wraps chosen for AI cars are not shown");  // v62
     LoadDifficultyIni();
     if (!InstallBalancingSetupHook()) Log("race balancing setup not hooked - Single Race events keep their own AI balancing");
     else InstallBalancingReadyHook();
@@ -3362,6 +3498,7 @@ const char* const kWeaponsModeNames[kWeaponsModeCount] = {"Classic", "Custom"};
 const char* const kEventModeNames[kEventModeCount] = {"Race", "HotPursuit", "CopHotPursuit"};
 const char* const kEventModeLabels[kEventModeCount] = {"Race", "Hot Pursuit (Racer)", "Hot Pursuit (Cop)"};
 const char* const kDifficultyNames[kDifficultyCount] = {"Easy", "Medium", "Hard"};
+const char* const kGridModeNames[kGridModeCount] = {"Random", "Custom"};
 const char* const kWeaponKeys[kWeaponCount] = {"RacerSpikeStrip", "RacerEMP", "Jammer", "Turbo",
                                                "CopSpikeStrip", "CopEMP", "RoadBlock", "Helicopter"};
 const char* const kWeaponLabels[kWeaponCount] = {"Spike Strip", "EMP", "Jammer", "Turbo",
@@ -3392,6 +3529,9 @@ void SR_SetConditions(const Conditions& c) {
     g_cond.timeProgression = c.timeProgression;
     g_cond.weaponLevel = c.weaponLevel;
     g_cond.traffic = c.traffic;
+    const Conditions before = g_cond;  // v62: its custom grid, to write only the fields that changed
+    g_cond.grid = c.grid;
+    memcpy(g_cond.gridCars, c.gridCars, sizeof(c.gridCars));
     LeaveCriticalSection(&g_condLock);
     // traffic (v46): written only when the level changed, so a hand-typed percentage between levels stays
     if (c.traffic != TrafficPercentLevel((int)ReadTrafficDensity(false))) {
@@ -3431,6 +3571,19 @@ void SR_SetConditions(const Conditions& c) {
     WritePrivateProfileStringW(L"HotPursuit", L"ParkedCops", v, g_iniPath);
     _snwprintf(v, 8, L"%d", c.copRacers);
     WritePrivateProfileStringW(L"CopHotPursuit", L"Racers", v, g_iniPath);
+    // custom grid (v62): a field is written only when it was changed, so hand-typed text stays
+    MultiByteToWideChar(CP_ACP, 0, kGridModeNames[c.grid], -1, w, 32);
+    WritePrivateProfileStringW(L"Event", L"Grid", w, g_iniPath);
+    for (int side = 0; side < kGridSideCount; ++side)
+        for (int i = 0; i < kGridSlots; ++i) {
+            if (GridSame(c.gridCars[side][i], before.gridCars[side][i])) continue;
+            wchar_t key[16], text[128];
+            char a[128];
+            GridKey(side, i, key);
+            Grid_Format(c.gridCars[side][i], a, sizeof(a));
+            MultiByteToWideChar(CP_UTF8, 0, a, -1, text, 128);
+            WritePrivateProfileStringW(kGridSections[side], key, text, g_iniPath);
+        }
 }
 
 bool SR_PickerVisible() {
@@ -3481,7 +3634,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 61 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 64 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;

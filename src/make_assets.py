@@ -35,7 +35,7 @@ def crop(cp):
 icons = [('IconPadView', 0xE042), ('IconPadA', 0xE022), ('IconPadB', 0xE023), ('IconPadLB', 0xE03B), ('IconPadRB', 0xE03E),
          ('IconDpadUpDown', 0xE036), ('IconDpadLeftRight', None), ('IconKeyUp', 0xE06C), ('IconKeyDown', 0xE06D),
          ('IconKeyLeft', 0xE06E), ('IconKeyRight', 0xE06F), ('IconKeyEnter', 0xE06B), ('IconKeycapLeft', 0xE047),
-         ('IconKeycapMiddle', 0xE048), ('IconKeycapRight', 0xE049)]
+         ('IconKeycapMiddle', 0xE048), ('IconKeycapRight', 0xE049), ('IconPadX', 0xE024)]
 ref, refs = crop(0xE022)
 refH = ref.height * refs / 1000.0   # Xbox A as the game draws it = 1.0
 lines += ['', 'enum IconId {'] + ['    %s,' % n for n, _ in icons] + ['    kIconCount', '};',
