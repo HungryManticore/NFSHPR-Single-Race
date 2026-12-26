@@ -50,8 +50,6 @@ Download the latest [release](../../releases). Unpack everything to the game's r
 
 
 # Known issues and limitations
-- **Rain in parts of the map** was an issue in the vanilla game as well: rain only fell in some zones even when selected. This is now fixed (see above).
-- **Respawned cops could appear in incorrect locations**, such as on top of guard rails or inside tunnel walls, because the vanilla game never checks their spawn points. This is now fixed (see above); if a spot still looks wrong, the helper's log (`NFSHPR_SingleRace.log`, lines starting with `cops:`) shows what was checked.
 - **Unknown compatibility with the [Event Randomizer mod](https://github.com/HungryManticore/NFSHPR-EventRandomizer).** They will likely conflict with one another, so it's best to avoid using both at the same time.
 - **Multiplayer has not been tested**. In theory, the mod should not touch the online mode.
 
