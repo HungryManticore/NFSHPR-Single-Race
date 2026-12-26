@@ -166,6 +166,7 @@
 //      driving at him (ONCOMING, with the last placement the helper knows of), and once per event the player's
 //      transform rows vs his direction of travel (to learn which row is forward).
 //
+// v64 (2026-12-26): ini [Opponents] Exclude removed.
 // v63 (2026-12-26): the Grid tab's cars and paints / wraps are drop-down lists (X on the controller, Space; cars in
 //   alphabetical order). Fix: AI racers' premade wraps were skipped - the scripts pass 0, not nil, for the AI.
 // v62 (2026-12-25, claude/single-race-custom-grid-feasibility.md): custom grid. "Grid" in Race Settings (ini [Event]
@@ -1288,8 +1289,6 @@ int Hook_CutsceneDir(lua_State* L) {
 
 struct OpponentSettings {
     int racers, cops, matchClass, avoidDuplicates, avoidPlayerModel, racerColours;
-    uint32_t exclude[64];
-    int excludeCount;
 };
 OpponentSettings S;
 // v45: ini [Traffic] Density, percent (100 = normal traffic), or -1 = the event's own value (key empty / missing)
@@ -1314,8 +1313,6 @@ const char kDefaultIni[] =
     "AvoidPlayerModel=0\r\n"
     "; 1 = AI racers get a random paint colour of their car (cops keep their liveries)\r\n"
     "RandomizeRacerColours=1\r\n"
-    "; vehicle ids never to pick, comma separated (ids are in the log)\r\n"
-    "Exclude=\r\n"
     "\r\n"
     "[Event]\r\n"
     "; Single Race events. Set in the overlay on the event picker (F5, or the RACE SETTINGS prompt on the picker).\r\n"
@@ -1618,18 +1615,6 @@ void LoadSettings() {
     if (!GetPrivateProfileStringW(L"Opponents", L"RandomizeRacerColours", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"Opponents", L"RandomizeRacerColours", L"1", g_iniPath);  // an older ini
     s.racerColours = IniInt(L"Opponents", L"RandomizeRacerColours", 1);
-    GetPrivateProfileStringW(L"Opponents", L"Exclude", L"", t, 512, g_iniPath);
-    uint32_t v = 0;
-    bool have = false;
-    for (const wchar_t* p = t;; ++p) {
-        if (*p >= L'0' && *p <= L'9') { v = v * 10 + (uint32_t)(*p - L'0'); have = true; }
-        else {
-            if (have && s.excludeCount < 64) s.exclude[s.excludeCount++] = v;
-            v = 0;
-            have = false;
-            if (!*p) break;
-        }
-    }
     S = s;
     // v45: traffic density
     InterlockedExchange(&g_trafficDensity, ReadTrafficDensity(true));
@@ -1665,12 +1650,6 @@ const char* ClassName(const Vehicle* v) {
     return v->side == 3 ? kCopClass[v->tier] : kRacerClass[v->tier];
 }
 const char* VName(const Vehicle* v) { return v ? v->name : "unknown"; }
-
-bool Excluded(uint32_t id) {
-    for (int i = 0; i < S.excludeCount; ++i)
-        if (S.exclude[i] == id) return true;
-    return false;
-}
 
 struct Slot { int competitor; uint32_t original, chosen, colour; int pre; };  // colour 0 = not chosen yet; pre: index into E.pre, -1 = none
 struct EventState {
@@ -1742,7 +1721,7 @@ uint32_t PickReplacement(uint32_t original, bool playerClass = false) {
     for (int pass = 0; pass < 2 && n == 0; ++pass) {  // pass 1 allows duplicates if needed
         for (int i = 0; i < kVehicleCount && n < 64; ++i) {
             const Vehicle* v = &kVehicles[i];
-            if (v->side != o->side || v->tier != tier || Excluded(v->id)) continue;
+            if (v->side != o->side || v->tier != tier) continue;
             if (p && v->id == p->id) continue;
             if (S.avoidPlayerModel && p && lstrcmpA(v->name, p->name) == 0) continue;
             if (pass == 0 && S.avoidDuplicates && UsedThisEvent(v->id)) continue;
@@ -3655,7 +3634,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 63 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 64 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
