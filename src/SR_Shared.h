@@ -5,8 +5,12 @@
 #include "SR_Grid.h"
 
 // Time of day presets (start hours as in NFSHPR Event Randomizer's preset buttons) and weather.
-enum TimeOfDay { kDawn, kMorning, kNoon, kAfternoon, kSunset, kNight, kTimeCount };
-enum Weather { kDry, kWet, kRain, kStorm, kStormRain, kWeatherCount };  // v59: Storm = no rain, Storm + Rain
+// v65: Random is a choice of the menu and the ini only (one past the real values); the helper rolls a real value at
+// every launch, and everything that applies conditions uses EventConditions(), never the raw choice.
+enum TimeOfDay { kDawn, kMorning, kNoon, kAfternoon, kSunset, kNight, kTimeCount, kTimeRandom = kTimeCount, kTimeChoiceCount };
+enum Weather { kDry, kWet, kRain, kStorm, kStormRain, kWeatherCount, kWeatherRandom = kWeatherCount, kWeatherChoiceCount };  // v59: Storm = no rain, Storm + Rain
+// v66: the hours that pass during a race: none, 2, 6, 12 (v36-v64 had Off / On; On = Normal)
+enum TimeProgression { kProgressOff, kProgressSlow, kProgressNormal, kProgressFast, kProgressCount };
 // Event mode chosen in the overlay: the picker lists each route once (its Race), and the helper launches
 // the route's Race, racer-side Hot Pursuit or (v29) cop-side Hot Pursuit.
 enum EventMode { kModeRace, kModeHotPursuit, kModeCopPursuit, kEventModeCount };
@@ -20,8 +24,8 @@ const int kMaxCharges = 5;
 
 struct Conditions {
     int eventMode; // EventMode
-    int time;      // TimeOfDay
-    int weather;   // Weather
+    int time;      // TimeOfDay, or kTimeRandom
+    int weather;   // Weather, or kWeatherRandom
     int weaponsMode;              // WeaponsMode
     int charges[kWeaponCount];    // Custom: 0..kMaxCharges per weapon
     int menuKey;   // virtual-key code that opens the overlay (ini [Overlay] Key)
@@ -32,7 +36,7 @@ struct Conditions {
     int hpRacers;    // Hot Pursuit: AI racers, kHpMin..kHpRacersMax
     int hpCops;      // Hot Pursuit: cops, kHpMin..kHpCopsMax; hpRacers + hpCops <= kMaxAI
     int copRacers;   // Cop Hot Pursuit (v29, ini [CopHotPursuit] Racers): AI racers, kCopRacersMin..kCopRacersMax
-    int timeProgression;  // v36, ini [Conditions] TimeProgression=On|Off: 1 = the clock runs as in the event, 0 = it stays at the start time
+    int timeProgression;  // TimeProgression (v36; v65: speeds), ini [Conditions] TimeProgression=Off|Slow|Normal|Fast
     int weaponLevel;      // v37, ini [Weapons] Level: kWeaponLevelMin..kWeaponLevelMax, for every weapon of every competitor
     int traffic;          // v46, ini [Traffic] Density: kTrafficEventDefault (key empty) or a level kTrafficLevelMin..kTrafficLevelMax
     int hpParked;         // v56, ini [HotPursuit] ParkedCops: cops that wait parked along the route, 0..hpCops
@@ -60,9 +64,10 @@ const int kCopRacersMin = 1, kCopRacersMax = 7, kDefaultCopRacers = 7;
 extern const char* const kEventModeNames[kEventModeCount];   // "Race", "HotPursuit", "CopHotPursuit" (ini values)
 extern const char* const kEventModeLabels[kEventModeCount];  // "Race", "Hot Pursuit (Racer)", "Hot Pursuit (Cop)" (menu text)
 extern const char* const kGridModeNames[kGridModeCount];     // "Random", "Custom" (ini values and menu text)
-extern const char* const kTimeNames[kTimeCount];      // "Dawn", ... (ini values)
-extern const char* const kWeatherNames[kWeatherCount];  // "Dry", "Wet", "Rain", "Storm", "Storm+Rain" (ini values)
-extern const char* const kWeatherLabels[kWeatherCount]; // "Dry", "Wet roads", "Rain", "Storm", "Storm + Rain" (menu text)
+extern const char* const kTimeNames[kTimeChoiceCount];      // "Dawn", ... "Random" (ini values and menu text)
+extern const char* const kWeatherNames[kWeatherChoiceCount];  // "Dry", "Wet", "Rain", "Storm", "Storm+Rain", "Random" (ini values)
+extern const char* const kWeatherLabels[kWeatherChoiceCount]; // "Dry", "Wet roads", "Rain", "Storm", "Storm + Rain", "Random" (menu text)
+extern const char* const kProgressNames[kProgressCount];  // "Off", "Slow", "Normal", "Fast" (ini values and menu text)
 extern const float kTimeHours[kTimeCount];
 extern const char* const kWeaponsModeNames[kWeaponsModeCount];  // "Classic", "Custom" (ini values)
 extern const char* const kWeaponKeys[kWeaponCount];    // ini keys
