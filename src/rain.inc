@@ -273,7 +273,7 @@ void RainTick() {
     if (GetCurrentThreadId() != g_tickThread) return;
     uint32_t ev = CurrentEventId(gm);
     bool sr = SingleRaceEvent(ev);
-    int weather = g_cond.weather;  // the overlay's choice (a plain int: read without the lock)
+    int weather = EventWeather();  // the overlay's choice, or what Random rolled (plain ints: read without the lock)
     bool rainy = weather == kRain || weather == kStormRain;
     bool want = g_cfgEnabled && rainy && sr && !InOnlineEvent(gm) && PlayerInRace(gm);
     if (ev != g_lastEvent) {

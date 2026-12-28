@@ -163,6 +163,23 @@ void RoutePath(LONG key, const wchar_t* suffix, wchar_t* out, size_t cap) {
     _snwprintf(out, cap, L"%ls\\route%ld%ls.csv", dir, (long)key, suffix);
     out[cap - 1] = 0;
 }
+// v66: the length of an event's route in metres from the header of route<n>_est.csv, 0 = unknown (time progression)
+float Metres(LONG ev) {
+    LONG key = RouteKey(ev);
+    if (key < 0) return 0;
+    wchar_t p[MAX_PATH];
+    char line[256];
+    RoutePath(key, L"_est", p, MAX_PATH);
+    float total = 0, game = 0;
+    if (FILE* f = _wfopen(p, L"r")) {
+        while (fgets(line, sizeof line, f) && line[0] == '#') {
+            if (const char* t = strstr(line, "total=")) total = (float)atof(t + 6);
+            if (const char* t = strstr(line, "game length ")) game = (float)atof(t + 12);
+        }
+        fclose(f);
+    }
+    return game > 0 ? game : total;
+}
 bool BinsGrow(int n) {
     if (n <= g_binN) return true;
     if (n > 12000) return false;

@@ -187,6 +187,12 @@
 //      Storm + Rain the rain falls on the whole map, not only in the game's own rain areas, and not under roofs.
 //      Weather Storm is now thunder without rain (isRain off); the new Storm + Rain (ini Storm+Rain) is the old Storm.
 //      ini [Conditions] RainEverywhere=1 (0 = off).
+// v65: Time of day and Weather can be Random: a real value is rolled at every launch (SendCommandLink), so the loading
+//      screen shows it; a restart keeps it. Time progression is Off / Slow / Normal / Fast instead of Off / On: the
+//      clock runs at half / once / twice the event's own speed (an ini with On = Normal).
+// v66: Time progression = hours after the chosen start time, on every route: Slow +2, Normal +6, Fast +12 (v65 scaled the
+//      event's own hours). They pass over the expected length of the race (route length at 60 m/s), not the event's own
+//      clock time, which often ended halfway through the race and left the sky standing still.
 //
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
@@ -1041,6 +1047,7 @@ void RestorePlayerSide() {
 }
 
 void LoadDifficultyIni();  // balancing.inc (v53)
+void RollConditions();     // v65
 
 int Hook_SendCommandLink(lua_State* L) {
     size_t len = 0;
@@ -1070,6 +1077,7 @@ int Hook_SendCommandLink(lua_State* L) {
             int difficulty = cond.difficulty;
             InterlockedExchange(&g_eventDifficulty, difficulty);
             LoadDifficultyIni();   // v53: the difficulty values, re-read at every launch
+            RollConditions();      // v65: Random time of day / weather
             char ai[40];
             if (chosen == kModeHotPursuit) _snprintf(ai, sizeof(ai), "%d racers + %d cops", cond.hpRacers, cond.hpCops);
             else _snprintf(ai, sizeof(ai), "%d racers", cop ? cond.copRacers : cond.raceRacers);
@@ -1350,15 +1358,16 @@ const char kDefaultIni[] =
     "\r\n"
     "[Conditions]\r\n"
     "; Single Race events. Set in the overlay on the event picker (F5, or the RACE SETTINGS prompt on the picker).\r\n"
-    "; TimeOfDay: Dawn, Morning, Noon, Afternoon, Sunset, Night\r\n"
+    "; TimeOfDay: Dawn, Morning, Noon, Afternoon, Sunset, Night, Random (a new one at every launch)\r\n"
     "TimeOfDay=Noon\r\n"
-    "; Weather: Dry, Wet, Rain, Storm (thunder, no rain), Storm+Rain\r\n"
+    "; Weather: Dry, Wet, Rain, Storm (thunder, no rain), Storm+Rain, Random (a new one at every launch)\r\n"
     "Weather=Dry\r\n"
     "; RainEverywhere: 1 = with Rain or Storm+Rain the rain falls on the whole map (not under roofs), 0 = only in\r\n"
     "; the game's own rain areas (the south)\r\n"
     "RainEverywhere=1\r\n"
-    "; TimeProgression: On = the clock runs as in the event, Off = it stays at the chosen time\r\n"
-    "TimeProgression=On\r\n"
+    "; TimeProgression: Off = the clock stays at the chosen time, Slow = 2 hours pass until about the end of\r\n"
+    "; the race, Normal = 6 hours, Fast = 12 hours\r\n"
+    "TimeProgression=Normal\r\n"
     "\r\n"
     "[Weapons]\r\n"
     "; Single Race Hot Pursuit events. Classic = no weapons for racers, cops have spike strips, roadblocks and\r\n"
@@ -1414,7 +1423,7 @@ const char kGridIni[] =
 
 CRITICAL_SECTION g_condLock;
 Conditions g_cond = {kModeRace, kNoon, kDry, kWeaponsClassic, {2, 2, 1, 1, 2, 2, 2, 1}, VK_F5, 0, kMedium,
-                     kDefaultRaceRacers, kDefaultHpRacers, kDefaultHpCops, kDefaultCopRacers, 1, kDefaultWeaponLevel,
+                     kDefaultRaceRacers, kDefaultHpRacers, kDefaultHpCops, kDefaultCopRacers, kProgressNormal, kDefaultWeaponLevel,
                      kTrafficEventDefault, 0};
 const int kDefaultCharges[kWeaponCount] = {2, 2, 1, 1, 2, 2, 2, 1};
 
@@ -1518,18 +1527,19 @@ void LoadConditions() {
     GetPrivateProfileStringW(L"Event", L"Difficulty", L"Medium", t, 64, g_iniPath);
     c.difficulty = NameIndex(t, kDifficultyNames, kDifficultyCount, kMedium);
     GetPrivateProfileStringW(L"Conditions", L"TimeOfDay", L"Noon", t, 64, g_iniPath);
-    c.time = NameIndex(t, kTimeNames, kTimeCount, kNoon);
+    c.time = NameIndex(t, kTimeNames, kTimeChoiceCount, kNoon);
     GetPrivateProfileStringW(L"Conditions", L"Weather", L"Dry", t, 64, g_iniPath);
-    c.weather = NameIndex(t, kWeatherNames, kWeatherCount, kDry);
+    c.weather = NameIndex(t, kWeatherNames, kWeatherChoiceCount, kDry);
     if (!lstrcmpiW(t, L"StormRain") || !lstrcmpiW(t, L"Storm + Rain")) c.weather = kStormRain;
     // v59: rain everywhere (an older ini: add the key and the new weather to the comment)
     if (!GetPrivateProfileStringW(L"Conditions", L"RainEverywhere", L"", t, 64, g_iniPath))
         WritePrivateProfileStringW(L"Conditions", L"RainEverywhere", L"1", g_iniPath);
-    // time progression (v36; an older ini: add it, On = the behaviour of earlier helpers)
+    // time progression (v36; an older ini: add it, Normal)
     if (!GetPrivateProfileStringW(L"Conditions", L"TimeProgression", L"", t, 64, g_iniPath))
-        WritePrivateProfileStringW(L"Conditions", L"TimeProgression", L"On", g_iniPath);
-    GetPrivateProfileStringW(L"Conditions", L"TimeProgression", L"On", t, 64, g_iniPath);
-    c.timeProgression = !(_wcsicmp(t, L"Off") == 0 || _wcsicmp(t, L"0") == 0 || _wcsicmp(t, L"false") == 0);
+        WritePrivateProfileStringW(L"Conditions", L"TimeProgression", L"Normal", g_iniPath);
+    GetPrivateProfileStringW(L"Conditions", L"TimeProgression", L"Normal", t, 64, g_iniPath);
+    c.timeProgression = NameIndex(t, kProgressNames, kProgressCount, kProgressNormal);  // v65; On (v36-v64) = Normal
+    if (_wcsicmp(t, L"0") == 0 || _wcsicmp(t, L"false") == 0) c.timeProgression = kProgressOff;
     GetPrivateProfileStringW(L"Overlay", L"Key", L"F5", t, 64, g_iniPath);
     c.menuKey = VK_F5;
     if ((t[0] == L'F' || t[0] == L'f') && t[1] >= L'1' && t[1] <= L'9') {
@@ -1636,6 +1646,25 @@ uint64_t Rand() {  // xorshift64*
     return g_rng * 0x2545F4914F6CDD1DULL;
 }
 unsigned RandBelow(unsigned n) { return n ? (unsigned)(Rand() % n) : 0; }
+
+// v65: what Random stands for in the launched event. Rolled at the launch, before the loading screen shows it; kept
+// apart from g_cond, which is re-read from the ini at every event start. A restart is no launch: it keeps the roll.
+volatile LONG g_rolledTime = kNoon, g_rolledWeather = kDry;
+int EventWeather() { int w = g_cond.weather; return w == kWeatherRandom ? (int)g_rolledWeather : w; }
+// The conditions of the event: the overlay's choices, with Random replaced by the rolled values.
+Conditions EventConditions() {
+    Conditions c = SR_GetConditions();
+    if (c.time == kTimeRandom) c.time = (int)g_rolledTime;
+    if (c.weather == kWeatherRandom) c.weather = (int)g_rolledWeather;
+    return c;
+}
+void RollConditions() {
+    InterlockedExchange(&g_rolledTime, (LONG)RandBelow(kTimeCount));
+    InterlockedExchange(&g_rolledWeather, (LONG)RandBelow(kWeatherCount));
+    Conditions c = SR_GetConditions();
+    if (c.time == kTimeRandom) Log("random time of day: %s", kTimeNames[g_rolledTime]);
+    if (c.weather == kWeatherRandom) Log("random weather: %s", kWeatherLabels[g_rolledWeather]);
+}
 
 const char* kRacerClass[] = {"?", "Sports", "Performance", "Super", "Exotic", "Hyper"};
 const char* kCopClass[] = {"?", "Traffic Police", "Highway Patrol", "Rapid Deployment", "Speed Enforcement", "Special Response"};
@@ -2187,21 +2216,41 @@ double WrapHour(double h) {
     return h;
 }
 
+// Time progression (v36; v66: fixed hours). The game runs the clock from start to finish over the cycle (minutes) and
+// stops it at the finish hour (clock update 0x39194C). Off: the finish is a moment after the start, so the clock barely
+// moves (finish = start exactly has no stop).
+const double kProgressHours[kProgressCount] = {0.001, 2.0, 6.0, 12.0};
+// The cycle: the race's expected length, so the clock arrives with the player. 60 m/s is the average from the event's
+// load to the finish in the user's races (55-70 m/s, 2026-12-26 to 28). Route length unknown: the event's own cycle.
+const double kClockMetresPerSecond = 60.0, kClockMinutesDefault = 5.0;
+double ClockMinutes(double routeMetres, double eventCycle) {
+    if (routeMetres > 1000.0) return routeMetres / kClockMetresPerSecond / 60.0;
+    return eventCycle > 0.0 ? eventCycle : kClockMinutesDefault;  // a few events have no cycle (0)
+}
+float RouteMetres(LONG ev);  // parked_cops.inc
+
 // SetTimeOfDay(start, finish, cycle, isWet, isRain, isThunder, isAlternativeWeather, overrideSun, sunDir)
 int Hook_SetTimeOfDay(lua_State* L) {
     if (!E.singleRace || InOnlineEvent()) return g_bindings[kSetTimeOfDay].original(L);
-    Conditions c = SR_GetConditions();
+    Conditions c = EventConditions();
     int top = lua_gettop_(L);
     if (top >= 2 && SlotType(ArgSlot(L, 1)) == LUA_TNUMBER) {
-        double start = *(double*)ArgSlot(L, 1);
         bool finishIsNumber = SlotType(ArgSlot(L, 2)) == LUA_TNUMBER;
-        double span = finishIsNumber ? *(double*)ArgSlot(L, 2) - start : 0.0;  // the clock runs as in the event
+        double span = kProgressHours[c.timeProgression];
         double ns = WrapHour(kTimeHours[c.time]);
         *(double*)ArgSlot(L, 1) = ns;
-        // Time progression Off (v36): the finish is a moment after the start, so the clock barely moves (finish =
-        // start exactly could be read as a full 24-hour lap, as a negative span wraps the long way round)
-        if (!c.timeProgression) span = 0.001;
-        if (finishIsNumber) *(double*)ArgSlot(L, 2) = WrapHour(ns + span);
+        bool cycleIsNumber = top >= 3 && SlotType(ArgSlot(L, 3)) == LUA_TNUMBER;
+        double cycle = cycleIsNumber ? *(double*)ArgSlot(L, 3) : 0.0;
+        float metres = 0;
+        if (c.timeProgression != kProgressOff) {
+            metres = RouteMetres(g_launchedEvent);
+            cycle = ClockMinutes(metres, cycle);
+        }
+        if (finishIsNumber) {
+            *(double*)ArgSlot(L, 2) = WrapHour(ns + span);
+            if (cycleIsNumber) *(double*)ArgSlot(L, 3) = cycle;
+            Log("conditions: the clock goes from %.2f to %.2f h in %.2f min (route %.0f m)", ns, WrapHour(ns + span), cycle, metres);
+        }
         if (top >= 8) SetFlagArg(L, 8, false);  // drop the event's fixed sun direction
     }
     if (top >= 6) {
@@ -2211,7 +2260,7 @@ int Hook_SetTimeOfDay(lua_State* L) {
         SetFlagArg(L, 6, c.weather == kStorm || c.weather == kStormRain);
     }
     Log("conditions: %s, %s, time progression %s", kTimeNames[c.time], kWeatherLabels[c.weather],
-        c.timeProgression ? "on" : "off");
+        kProgressNames[c.timeProgression]);
     return g_bindings[kSetTimeOfDay].original(L);
 }
 
@@ -2652,6 +2701,7 @@ bool Install(Binding& b, int slot) {
 #include "cops_safe.inc"
 // v56: parked cops, race lines and cops behind (section 16)
 #include "parked_cops.inc"
+float RouteMetres(LONG ev) { return parked::Metres(ev); }  // v66
 // v59: rain everywhere (rain.inc header)
 #include "rain.inc"
 
@@ -3171,7 +3221,7 @@ uint64_t Hook_CvmUpdate(uintptr_t vm) {
     if (ev != g_loadLoggedEvent || car != g_loadLoggedVehicle) {
         g_loadLoggedEvent = ev;
         g_loadLoggedVehicle = car;
-        Conditions c = SR_GetConditions();
+        Conditions c = EventConditions();
         Log("event info: Single Race event %u, car %u %s -> class %s (string %u); time %s, weather %s", ev, car,
             VName(v), ClassName(v), name, kTimeNames[c.time], kWeatherLabels[c.weather]);
     }
@@ -3183,7 +3233,7 @@ bool PickerDetails() { return SR_PickerVisible() && !InOnlineEvent(); }
 
 bool Hook_CvmStartTime(uintptr_t vm, int64_t* out) {
     if (!out || !(SingleRaceChallenge(vm, nullptr) || PickerDetails())) return g_cvmStartTimeOriginal(vm, out);
-    Conditions c = SR_GetConditions();
+    Conditions c = EventConditions();
     int64_t seconds = (int64_t)(WrapHour(kTimeHours[c.time]) * 3600.0 + 0.5);  // keeps the minutes (15:30, 19:30)
     *out = seconds * 1000000;
     return true;
@@ -3192,7 +3242,7 @@ bool Hook_CvmStartTime(uintptr_t vm, int64_t* out) {
 bool Hook_CvmWeatherIcon(uintptr_t vm, uint32_t* out, int index) {
     if (!out || index < 0 || index > 1 || !(SingleRaceChallenge(vm, nullptr) || PickerDetails()))
         return g_cvmWeatherIconOriginal(vm, out, index);
-    Conditions c = SR_GetConditions();
+    Conditions c = EventConditions();
     *out = index == 0 ? TimeIcon(c.time) : WeatherIconId(c.weather);  // 0 = no second icon (dry)
     return true;
 }
@@ -3298,8 +3348,9 @@ bool PickerValue(const char* s, size_t len, int* v) {
     }
     // time / weather icons for the details tab (published by sr_info.lua; before the first event the
     // ChallengeReporter data source those fields used does not exist yet)
-    if (StrIs(s, len, "Weather1")) { *v = (int)TimeIcon(c.time); return true; }
-    if (StrIs(s, len, "Weather2")) { *v = (int)WeatherIconId(c.weather); return true; }
+    // v65: Random has no icon; a random weather hides the time icon too, as a sun alone means dry
+    if (StrIs(s, len, "Weather1")) { *v = c.time == kTimeRandom || c.weather == kWeatherRandom ? 0 : (int)TimeIcon(c.time); return true; }
+    if (StrIs(s, len, "Weather2")) { *v = c.weather == kWeatherRandom ? 0 : (int)WeatherIconId(c.weather); return true; }
     for (int w = 0; w < kWeaponCount; ++w)
         if (StrIs(s, len, kWeaponKeys[w])) {
             *v = !hp ? 0 : c.weaponsMode == kWeaponsClassic ? kClassicCharges[w] : c.charges[w];
@@ -3350,9 +3401,13 @@ int Hook_ResolveStringBinding(lua_State* L) {
             Log("picker details: summary \"%s\"", sum);
         }
         if (StrIs(s + 3, len - 3, "Time")) {  // "12:00HRS", as the game's (TIME,OFDAY) format shows it
-            int minutes = (int)(WrapHour(kTimeHours[c.time]) * 60.0 + 0.5) % (24 * 60);
             char t[16];
-            _snprintf(t, sizeof(t), "%02d:%02dHRS", minutes / 60, minutes % 60);
+            if (c.time == kTimeRandom) {
+                strcpy(t, "RANDOM");  // v65
+            } else {
+                int minutes = (int)(WrapHour(kTimeHours[c.time]) * 60.0 + 0.5) % (24 * 60);
+                _snprintf(t, sizeof(t), "%02d:%02dHRS", minutes / 60, minutes % 60);
+            }
             t[sizeof(t) - 1] = 0;
             lua_settop_(L, 0);
             lua_pushstring_(L, t);
@@ -3490,9 +3545,10 @@ DWORD WINAPI Worker(LPVOID) {
 
 }  // namespace
 
-const char* const kTimeNames[kTimeCount] = {"Dawn", "Morning", "Noon", "Afternoon", "Sunset", "Night"};
-const char* const kWeatherNames[kWeatherCount] = {"Dry", "Wet", "Rain", "Storm", "Storm+Rain"};
-const char* const kWeatherLabels[kWeatherCount] = {"Dry", "Wet roads", "Rain", "Storm", "Storm + Rain"};
+const char* const kTimeNames[kTimeChoiceCount] = {"Dawn", "Morning", "Noon", "Afternoon", "Sunset", "Night", "Random"};
+const char* const kWeatherNames[kWeatherChoiceCount] = {"Dry", "Wet", "Rain", "Storm", "Storm+Rain", "Random"};
+const char* const kWeatherLabels[kWeatherChoiceCount] = {"Dry", "Wet roads", "Rain", "Storm", "Storm + Rain", "Random"};
+const char* const kProgressNames[kProgressCount] = {"Off", "Slow", "Normal", "Fast"};
 const float kTimeHours[kTimeCount] = {6.0f, 9.0f, 12.0f, 15.5f, 19.5f, 23.0f};  // Event Randomizer's presets
 const char* const kWeaponsModeNames[kWeaponsModeCount] = {"Classic", "Custom"};
 const char* const kEventModeNames[kEventModeCount] = {"Race", "HotPursuit", "CopHotPursuit"};
@@ -3548,7 +3604,8 @@ void SR_SetConditions(const Conditions& c) {
     WritePrivateProfileStringW(L"Conditions", L"TimeOfDay", w, g_iniPath);
     MultiByteToWideChar(CP_ACP, 0, kWeatherNames[c.weather], -1, w, 32);
     WritePrivateProfileStringW(L"Conditions", L"Weather", w, g_iniPath);
-    WritePrivateProfileStringW(L"Conditions", L"TimeProgression", c.timeProgression ? L"On" : L"Off", g_iniPath);
+    MultiByteToWideChar(CP_ACP, 0, kProgressNames[c.timeProgression], -1, w, 32);
+    WritePrivateProfileStringW(L"Conditions", L"TimeProgression", w, g_iniPath);
     MultiByteToWideChar(CP_ACP, 0, kWeaponsModeNames[c.weaponsMode], -1, w, 32);
     WritePrivateProfileStringW(L"Weapons", L"Mode", w, g_iniPath);
     _snwprintf(w, 32, L"%d", c.weaponLevel);
@@ -3634,7 +3691,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 64 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 66 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;
