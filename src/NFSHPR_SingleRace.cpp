@@ -193,6 +193,7 @@
 // v66: Time progression = hours after the chosen start time, on every route: Slow +2, Normal +6, Fast +12 (v65 scaled the
 //      event's own hours). They pass over the expected length of the race (route length at 60 m/s), not the event's own
 //      clock time, which often ended halfway through the race and left the sky standing still.
+// v67: Custom weapons go up to 9 charges each (was 5), in Race Settings and the ini.
 //
 // Every address is verified before use; on any mismatch the plugin does nothing.
 // Log: NFSHPR_SingleRace.log next to the asi.
@@ -1371,7 +1372,7 @@ const char kDefaultIni[] =
     "\r\n"
     "[Weapons]\r\n"
     "; Single Race Hot Pursuit events. Classic = no weapons for racers, cops have spike strips, roadblocks and\r\n"
-    "; the helicopter. Custom = the charges below (0-5) for racers (the player included) and cops.\r\n"
+    "; the helicopter. Custom = the charges below (0-9) for racers (the player included) and cops.\r\n"
     "; Level: weapon level 1-3, for all weapons of the player, the AI racers and the cops (both Modes)\r\n"
     "Level=1\r\n"
     "Mode=Classic\r\n"
@@ -3383,7 +3384,7 @@ int Hook_ResolveStringBinding(lua_State* L) {
         sig = sig * 11 + c.hpRacers;
         sig = sig * 11 + c.hpCops;
         sig = sig * 11 + c.copRacers;
-        for (int w = 0; w < kWeaponCount; ++w) sig = sig * 7 + c.charges[w];
+        for (int w = 0; w < kWeaponCount; ++w) sig = sig * 11 + c.charges[w];
         if (sig != g_pickerLoggedSig) {
             g_pickerLoggedSig = sig;
             int r[kWeaponCount];
@@ -3691,7 +3692,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         if (GetFileSize(g_log, nullptr) > (1u << 20)) SetEndOfFile(g_log);
         SetFilePointer(g_log, 0, nullptr, FILE_END);
     }
-    Log("---- NFSHPR Single Race helper 66 (%d cars in the class table)", kVehicleCount);
+    Log("---- NFSHPR Single Race helper 67 (%d cars in the class table)", kVehicleCount);
     HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
     return TRUE;

@@ -20,7 +20,7 @@ enum WeaponsMode { kWeaponsClassic, kWeaponsCustom, kWeaponsModeCount };
 enum Difficulty { kEasy, kMedium, kHard, kDifficultyCount };
 // The 8 weapons, in menu order: racers first, then cops.
 enum Weapon { kRacerSpikeStrip, kRacerEMP, kJammer, kTurbo, kCopSpikeStrip, kCopEMP, kRoadBlock, kHelicopter, kWeaponCount };
-const int kMaxCharges = 5;
+const int kMaxCharges = 9;  // v67 (was 5); the career goes up to 12 for the player
 
 struct Conditions {
     int eventMode; // EventMode
