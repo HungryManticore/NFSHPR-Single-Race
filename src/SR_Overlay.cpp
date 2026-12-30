@@ -19,6 +19,8 @@
 // v28: the game's own fonts (traced from UI\FONTS: 535957 italic for tab and option names, 368865 for values and
 //   prompts) and the game's button-prompt glyphs, embedded in SR_Assets.h. Prompts follow the last device used:
 //   a newly pressed keyboard key switches them to keyboard keycaps, a pad button / trigger / stick to the controller.
+// v68: the menu is laid out and sized for the back buffer, not the window. In Borderless the window fills the screen
+//   while the back buffer has the resolution set in the game, which put the menu partly outside the picture.
 
 #include "SR_Shared.h"
 #include <d3d11.h>
@@ -49,6 +51,7 @@ bool g_imguiReady;
 HWND g_hwnd;
 WNDPROC g_origWndProc;
 ID3D11Device* g_device;  // the device ImGui's DX11 backend was initialised with (not owned)
+UINT g_layoutH;           // back-buffer height the fonts and the style were sized for (v68)
 float g_fontPx = 20.0f;   // layout unit ("em"); the fonts are sized from it by their cap heights
 ImFont* g_fontReg;          // values, prompts (368865)
 ImFont* g_fontIt;           // tab names, option names, window title (535957)
@@ -920,6 +923,7 @@ void ResampleIcon(const IconData& src, unsigned char* dst, int pitch, int dw, in
 // regular caps (as in the game's footer).
 void LoadFonts(float em) {
     ImGuiIO& io = ImGui::GetIO();
+    g_iconsReady = false;
     static const ImWchar ranges[] = {0x0020, 0x017F, 0};
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = false;  // static data
@@ -973,6 +977,29 @@ void LoadFonts(float em) {
     g_iconsReady = true;
 }
 
+// Sizes the style and the fonts for a back buffer of this height (v68; before, the window's height was used). Not
+// inside an ImGui frame. When called again, the backend's font texture has to be invalidated as well.
+void SetLayoutHeight(UINT height) {
+    g_layoutH = height;
+    int fontSize = SR_GetConditions().fontSize;
+    g_fontPx = fontSize > 0 ? (float)fontSize : height * 0.024f;
+    if (g_fontPx < 16) g_fontPx = 16;
+    if (g_fontPx > 44) g_fontPx = 44;
+
+    ImGuiStyle& st = ImGui::GetStyle();
+    st = ImGuiStyle();  // ScaleAllSizes is cumulative
+    ImGui::StyleColorsDark();
+    st.WindowRounding = 8;
+    st.FrameRounding = 5;
+    st.WindowBorderSize = 1;
+    st.ScaleAllSizes(g_fontPx / 16.0f);
+    ImVec4* c = st.Colors;
+    c[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.07f, 0.09f, 0.94f);
+    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = ImVec4(0.10f, 0.22f, 0.45f, 1.0f);
+    ImGui::GetIO().Fonts->Clear();
+    LoadFonts(g_fontPx);
+}
+
 bool InitImGui(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC desc;
     if (FAILED(sc->GetDesc(&desc)) || !desc.OutputWindow) return false;
@@ -982,29 +1009,14 @@ bool InitImGui(IDXGISwapChain* sc) {
     dev->GetImmediateContext(&ctx);
 
     g_hwnd = desc.OutputWindow;
-    RECT rc;
-    GetClientRect(g_hwnd, &rc);
-    float h = (float)(rc.bottom - rc.top);
-    if (h < 100) h = (float)desc.BufferDesc.Height;
-    int fontSize = SR_GetConditions().fontSize;
-    g_fontPx = fontSize > 0 ? (float)fontSize : h * 0.024f;
-    if (g_fontPx < 16) g_fontPx = 16;
-    if (g_fontPx > 44) g_fontPx = 44;
+    RECT rc = {};
+    GetClientRect(g_hwnd, &rc);  // only for the log and as the fallback
 
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    ImGui::StyleColorsDark();
-    ImGuiStyle& st = ImGui::GetStyle();
-    st.WindowRounding = 8;
-    st.FrameRounding = 5;
-    st.WindowBorderSize = 1;
-    st.ScaleAllSizes(g_fontPx / 16.0f);
-    ImVec4* c = st.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.07f, 0.09f, 0.94f);
-    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = ImVec4(0.10f, 0.22f, 0.45f, 1.0f);
-    LoadFonts(g_fontPx);
+    SetLayoutHeight(desc.BufferDesc.Height ? desc.BufferDesc.Height : (UINT)(rc.bottom - rc.top));
     // Prompts start with the controller if one is connected, else the keyboard; then they follow the last input.
     if (g_realGetState) {
         XState xs;
@@ -1024,8 +1036,9 @@ bool InitImGui(IDXGISwapChain* sc) {
     g_origWndProc = (WNDPROC)(unicode ? SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)OverlayWndProc)
                                       : SetWindowLongPtrA(g_hwnd, GWLP_WNDPROC, (LONG_PTR)OverlayWndProc));
     char k[16];
-    SR_Log("overlay: ready on window %p (%dx%d back buffer, font %d px, game fonts %s, prompts %s, starting with %s), "
-           "menu key %s or the footer prompt (Menu/Start)", (void*)g_hwnd, (int)desc.BufferDesc.Width, (int)desc.BufferDesc.Height, (int)g_fontPx,
+    SR_Log("overlay: ready on window %p (%dx%d back buffer, %dx%d window, font %d px, game fonts %s, prompts %s, starting with %s), "
+           "menu key %s or the footer prompt (Menu/Start)", (void*)g_hwnd, (int)desc.BufferDesc.Width, (int)desc.BufferDesc.Height,
+           (int)(rc.right - rc.left), (int)(rc.bottom - rc.top), (int)g_fontPx,
            g_fontReg != g_fontIt ? "yes" : "no", g_iconsReady ? "yes" : "no", g_inputDev == kDevPad ? "controller" : "keyboard",
            KeyName(SR_GetConditions().menuKey, k));
     return true;
@@ -1160,17 +1173,25 @@ void OnPresent(IDXGISwapChain* sc) {
         return;
     }
 
-    ImGui::GetIO().MouseDrawCursor = false;
-    ImGui_ImplDX11_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
-    DrawMenu();
-    ImGui::Render();
-
     ID3D11Texture2D* bb = nullptr;
     if (SUCCEEDED(sc->GetBuffer(0, kIID_ID3D11Texture2D, (void**)&bb)) && bb) {
         D3D11_TEXTURE2D_DESC td;
         bb->GetDesc(&td);
+        if (td.Height != g_layoutH) {  // the resolution was changed in the game's settings
+            ImGui_ImplDX11_InvalidateDeviceObjects();  // NewFrame uploads the new font atlas
+            SetLayoutHeight(td.Height);
+            SR_Log("overlay: back buffer is now %ux%u, font %d px", td.Width, td.Height, (int)g_fontPx);
+        }
+        ImGui::GetIO().MouseDrawCursor = false;
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        // The backend took the window's size; the menu is drawn into the back buffer, which can be smaller or larger
+        // (Borderless with a resolution other than the screen's).
+        ImGui::GetIO().DisplaySize = ImVec2((float)td.Width, (float)td.Height);
+        ImGui::NewFrame();
+        DrawMenu();
+        ImGui::Render();
+
         D3D11_RENDER_TARGET_VIEW_DESC rd = {};
         rd.Format = ViewFormat(td.Format);
         rd.ViewDimension = td.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
